@@ -20,6 +20,14 @@ pub use oxidd_core::util::{
 pub trait MaybeSync: maybe_sync::Bound {}
 impl<T: ?Sized + maybe_sync::Bound> MaybeSync for T {}
 
+/// [`Send`] with the `multi-threading` feature, and no bound without it
+///
+/// For values that the workers of a manager may hand back to the calling
+/// thread, e.g., the error of a closure passed to an operation that calls it
+/// from the workers.
+pub trait MaybeSend: maybe_sync::SendBound {}
+impl<T: ?Sized + maybe_sync::SendBound> MaybeSend for T {}
+
 /// The feature-dependent part of [`MaybeSync`], sealed so that it can only be
 /// used through it
 mod maybe_sync {
@@ -32,6 +40,16 @@ mod maybe_sync {
     pub trait Bound {}
     #[cfg(not(feature = "multi-threading"))]
     impl<T: ?Sized> Bound for T {}
+
+    #[cfg(feature = "multi-threading")]
+    pub trait SendBound: Send {}
+    #[cfg(feature = "multi-threading")]
+    impl<T: ?Sized + Send> SendBound for T {}
+
+    #[cfg(not(feature = "multi-threading"))]
+    pub trait SendBound {}
+    #[cfg(not(feature = "multi-threading"))]
+    impl<T: ?Sized> SendBound for T {}
 }
 
 // We have a few `allow(unused)` attributes here to not spam the user with

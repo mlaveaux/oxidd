@@ -11,6 +11,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
+use oxidd_core::error::OutOfMemory;
 use oxidd_core::function::{EdgeOfFunc, Function, INodeValOfFunc, OwnEdgeOfFunc};
 use oxidd_core::util::{AllocResult, EdgeDropGuard, Own, Ref, SatCountCache, SatCountNumber};
 use oxidd_core::{ApplyCache, InnerNode, LevelNo, Manager, Node, NodeID};
@@ -1753,7 +1754,9 @@ where
     ///
     /// Before event `e` fires on a node `node` at its `top` level, saturation
     /// fires the relation returned by `relation(e, node)`. This allows learning
-    /// the relation on the fly, for the vectors of `node`.
+    /// the relation on the fly, for the vectors of `node`. An error of
+    /// `relation` stops saturation and is returned, and running out of memory
+    /// is converted into `E`.
     ///
     /// Intermediate results are memoized in the apply cache, and the key does
     /// not contain the events. `epoch` stands in for them: every call with the
@@ -1765,17 +1768,18 @@ where
     /// results. Nothing has to be swept, since entries of other epochs never
     /// match and are overwritten like any other entry.
     #[inline]
-    pub fn saturate_edge<'id, Rel>(
+    pub fn saturate_edge<'id, Rel, E>(
         manager: &<Self as Function>::Manager<'id>,
         level: LevelNo,
         set: Ref<'_, EdgeOfFunc<'id, Self>>,
         events: &[SaturationEvent<Ref<'_, EdgeOfFunc<'id, Self>>>],
         epoch: u32,
         relation: &Rel,
-    ) -> AllocResult<OwnEdgeOfFunc<'id, Self>>
+    ) -> Result<OwnEdgeOfFunc<'id, Self>, E>
     where
         Rel: ?Sized
-            + Fn(usize, Ref<'_, EdgeOfFunc<'id, Self>>) -> AllocResult<OwnEdgeOfFunc<'id, Self>>,
+            + Fn(usize, Ref<'_, EdgeOfFunc<'id, Self>>) -> Result<OwnEdgeOfFunc<'id, Self>, E>,
+        E: From<OutOfMemory>,
     {
         crate::saturate::saturate(
             manager,
@@ -2060,19 +2064,20 @@ pub mod mt {
         /// relational products and unions that fire the events. `relation` is
         /// called from every worker, also concurrently.
         #[inline]
-        pub fn saturate_edge<'id, Rel>(
+        pub fn saturate_edge<'id, Rel, E>(
             manager: &<Self as Function>::Manager<'id>,
             level: LevelNo,
             set: Ref<'_, EdgeOfFunc<'id, Self>>,
             events: &[SaturationEvent<Ref<'_, EdgeOfFunc<'id, Self>>>],
             epoch: u32,
             relation: &Rel,
-        ) -> AllocResult<OwnEdgeOfFunc<'id, Self>>
+        ) -> Result<OwnEdgeOfFunc<'id, Self>, E>
         where
             INodeValOfFunc<'id, Self>: Send + Sync,
             Rel: ?Sized
-                + Fn(usize, Ref<'_, EdgeOfFunc<'id, Self>>) -> AllocResult<OwnEdgeOfFunc<'id, Self>>
+                + Fn(usize, Ref<'_, EdgeOfFunc<'id, Self>>) -> Result<OwnEdgeOfFunc<'id, Self>, E>
                 + Sync,
+            E: From<OutOfMemory> + Send,
         {
             let saturate = || {
                 crate::saturate::saturate(

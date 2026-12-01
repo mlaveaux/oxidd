@@ -795,12 +795,9 @@ fn saturation_event(
 ) -> AllocResult<(SaturationEvent, LDDFunction)> {
     let top = *read.iter().chain(write).min().unwrap();
 
-    let mut meta_at_top = LDDFunction::relation_meta(manager, read, write)?.meta;
-    for _ in 0..top {
-        meta_at_top = meta_at_top.node().unwrap().1;
-    }
+    let meta = LDDFunction::relation_meta(manager, read, write)?.meta;
     Ok((
-        SaturationEvent { meta_at_top, top },
+        SaturationEvent::new(&meta, top),
         from_vectors(manager, rel)?,
     ))
 }
@@ -847,8 +844,9 @@ fn saturate_matches_naive(threads: u32) -> AllocResult<()> {
                 .unzip();
             for set in &sets {
                 let result =
-                    from_vectors(manager, set)?
-                        .saturate(&events, epoch as u32, |e, _| Ok(relations[e].clone()))?;
+                    from_vectors(manager, set)?.saturate(&events, epoch as u32, |_, e, _| {
+                        AllocResult::Ok(relations[e].clone())
+                    })?;
                 let expected = naive_saturate(set, group);
                 assert_eq!(
                     to_vectors(&result),
@@ -889,9 +887,11 @@ fn saturate_reaches_fixpoint() -> AllocResult<()> {
         ]
         .into_iter()
         .unzip();
-        let relation = |e: usize, _: &LDDFunction| Ok(relations[e].clone());
+        // The relation closure receives the manager that saturation runs on, so
+        // it is generic in its brand and written at every call.
+        let relation = |e: usize| AllocResult::Ok(relations[e].clone());
         let init = from_vectors(manager, [[0, 0, 0]])?;
-        let result = init.saturate(&events, 0, relation)?;
+        let result = init.saturate(&events, 0, |_, e, _| relation(e))?;
 
         let expected = (0..2)
             .flat_map(|x| (0..5).map(move |c| vec![x, c, 0]))
@@ -900,9 +900,9 @@ fn saturate_reaches_fixpoint() -> AllocResult<()> {
         assert_eq!(to_vectors(&result), expected);
 
         // The same epoch reuses the cached results
-        assert!(init.saturate(&events, 0, relation)? == result);
+        assert!(init.saturate(&events, 0, |_, e, _| relation(e))? == result);
         // Without events, the set is returned unchanged
-        assert!(init.saturate(&[], 1, relation)? == init);
+        assert!(init.saturate(&[], 1, |_, e, _| relation(e))? == init);
         Ok(())
     })
 }
@@ -915,7 +915,7 @@ fn saturate_learns_on_the_fly(threads: u32) -> AllocResult<()> {
         let (event, _) = saturation_event(manager, &Vectors::new(), &[1], &[1])?;
         let events = [event];
         let learned = std::sync::Mutex::new(LDDFunction::empty_set(manager));
-        let relation = |e: usize, node: &LDDFunction| {
+        let relation = |e: usize, node: &LDDFunction| -> AllocResult<LDDFunction> {
             assert_eq!(e, 0);
             let mut learned = learned.lock().unwrap();
             let mut spine = node.clone();
@@ -932,7 +932,7 @@ fn saturate_learns_on_the_fly(threads: u32) -> AllocResult<()> {
         let mut epoch = 0;
         let result = loop {
             let before = learned.lock().unwrap().clone();
-            let result = init.saturate(&events, epoch, relation)?;
+            let result = init.saturate(&events, epoch, |_, e, node| relation(e, node))?;
             if *learned.lock().unwrap() == before {
                 break result;
             }

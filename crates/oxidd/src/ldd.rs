@@ -82,17 +82,40 @@ pub struct RelationMeta {
 }
 
 /// One event (transition group) used by [`LDDFunction::saturate`].
-///
-/// See [`LDDFunction::relation_meta`] for how to compute a full `meta`;
-/// `meta_at_top` must be `meta` descended `top` times (e.g., via repeated
-/// [`LDDFunction::node`]), so that its own root describes position `top` of the
-/// vectors. The relation of the event is provided by the `relation` closure of
 /// [`LDDFunction::saturate`].
 pub struct SaturationEvent {
-    /// The event's relation meta-LDD, descended `top` times.
-    pub meta_at_top: LDDFunction,
+    /// The event's relation meta-LDD, descended `top` times, so that its root
+    /// describes position `top` of the vectors.
+    pub(crate) meta_at_top: LDDFunction,
     /// First (topmost) position of the vectors that this event reads or writes.
-    pub top: ::oxidd_core::LevelNo,
+    pub(crate) top: ::oxidd_core::LevelNo,
+}
+
+#[cfg(any(feature = "manager-pointer", feature = "manager-index"))]
+impl SaturationEvent {
+    /// Returns the event with relation meta-LDD `meta` (see
+    /// [`LDDFunction::relation_meta`]) whose first read or written position is
+    /// `top`.
+    ///
+    /// # Panics
+    ///
+    /// If `meta` does not cover the positions up to `top`.
+    pub fn new(meta: &LDDFunction, top: ::oxidd_core::LevelNo) -> Self {
+        let mut meta_at_top = meta.clone();
+        for _ in 0..top {
+            let (_, down, _) = meta_at_top
+                .node()
+                .expect("a meta-LDD covers every position up to its last one");
+            meta_at_top = down;
+        }
+        Self { meta_at_top, top }
+    }
+
+    /// Returns the first (topmost) position of the vectors that this event
+    /// reads or writes.
+    pub fn top(&self) -> ::oxidd_core::LevelNo {
+        self.top
+    }
 }
 
 /// Generates the inherent methods of the public `LDDFunction` wrapper by
@@ -345,8 +368,14 @@ macro_rules! ldd_function_methods {
             /// Every vector in `self` must have the same length, and the events
             /// must fit within it. Before event `e` fires on a node `node` at
             /// its `top` level, saturation fires the relation returned by
-            /// `relation(e, node)`, which may learn the relation on the fly for
-            /// the vectors of `node`. With the `multi-threading` feature,
+            /// `relation(manager, e, node)`, which may learn the relation on the
+            /// fly for the vectors of `node`. `manager` is the manager that
+            /// saturation runs on, so that `relation` can use the `_edge`
+            /// variants of the operations instead of locking the manager again.
+            /// An error of `relation` stops saturation and is returned, and
+            /// running out of memory is converted into `E`.
+            ///
+            /// With the `multi-threading` feature,
             /// `relation` is called from the workers of the manager, also
             /// concurrently, hence [`MaybeSync`][$crate::util::MaybeSync];
             /// without it, on the calling thread. It is called while the
@@ -356,15 +385,20 @@ macro_rules! ldd_function_methods {
             /// key does not contain the relations. `epoch` stands in for them,
             /// and must be changed whenever a relation changes, also when it
             /// was learned during the previous call.
-            pub fn saturate<F>(
+            pub fn saturate<F, E>(
                 &self,
                 events: &[$crate::ldd::SaturationEvent],
                 epoch: u32,
                 relation: F,
-            ) -> ::oxidd_core::util::AllocResult<Self>
+            ) -> ::std::result::Result<Self, E>
             where
-                F: Fn(usize, &Self) -> ::oxidd_core::util::AllocResult<Self>
+                F: for<'id> Fn(
+                        &<Self as ::oxidd_core::function::Function>::Manager<'id>,
+                        usize,
+                        &Self,
+                    ) -> ::std::result::Result<Self, E>
                     + $crate::util::MaybeSync,
+                E: ::std::convert::From<::oxidd_core::error::OutOfMemory> + $crate::util::MaybeSend,
             {
                 use ::oxidd_core::function::Function;
                 self.with_manager_shared(|manager, _| {
@@ -376,17 +410,22 @@ macro_rules! ldd_function_methods {
             /// using the already-borrowed `manager`; the lock-free counterpart
             /// of [`saturate`][Self::saturate]. Every event must have
             /// `top >= level`.
-            pub fn saturate_edge<F>(
-                manager: &<Self as ::oxidd_core::function::Function>::Manager<'_>,
+            pub fn saturate_edge<'id, F, E>(
+                manager: &<Self as ::oxidd_core::function::Function>::Manager<'id>,
                 level: ::oxidd_core::LevelNo,
                 set: &Self,
                 events: &[$crate::ldd::SaturationEvent],
                 epoch: u32,
                 relation: F,
-            ) -> ::oxidd_core::util::AllocResult<Self>
+            ) -> ::std::result::Result<Self, E>
             where
-                F: Fn(usize, &Self) -> ::oxidd_core::util::AllocResult<Self>
+                F: Fn(
+                        &<Self as ::oxidd_core::function::Function>::Manager<'id>,
+                        usize,
+                        &Self,
+                    ) -> ::std::result::Result<Self, E>
                     + $crate::util::MaybeSync,
+                E: ::std::convert::From<::oxidd_core::error::OutOfMemory> + $crate::util::MaybeSend,
             {
                 use ::oxidd_core::{Manager, function::Function};
                 let events: Vec<_> = events
@@ -396,9 +435,11 @@ macro_rules! ldd_function_methods {
                         top: event.top,
                     })
                     .collect();
-                let relation = |e: usize, node: ::oxidd_core::util::Ref<'_, _>| {
+                let relation = |e: usize,
+                                node: ::oxidd_core::util::Ref<'_, _>|
+                 -> ::std::result::Result<_, E> {
                     let node = Self::from_edge_ref(manager, node);
-                    let relation = relation(e, &node)?;
+                    let relation = relation(manager, e, &node)?;
                     Ok(manager.clone_edge(relation.as_edge(manager)))
                 };
                 let set = set.as_edge(manager);

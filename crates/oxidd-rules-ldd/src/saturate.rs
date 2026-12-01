@@ -22,7 +22,8 @@
 //! the node an event is about to fire on. This allows learning the relations
 //! on the fly, for exactly the states that saturation reaches.
 
-use oxidd_core::util::{AllocResult, EdgeDropGuard, Own, Ref};
+use oxidd_core::error::OutOfMemory;
+use oxidd_core::util::{EdgeDropGuard, Own, Ref};
 use oxidd_core::{ApplyCache, LevelNo, Node};
 
 use crate::apply_rec::{apply_relational_successors, apply_union, spine};
@@ -39,13 +40,16 @@ use crate::{LDDManager, LDDOp, LDDTerminal, SaturationEvent, make_node, stat};
 /// `set`. With a parallel recursor, `relation` is called from any worker, also
 /// concurrently.
 ///
+/// An error returned by `relation` stops saturation and is returned; running
+/// out of memory is converted into `E`.
+///
 /// The results are memoized in the apply cache, keyed on `epoch`, which stands
 /// in for the relations: calls with the same `epoch` share their cached
 /// results, so it has to differ whenever the relations differ. In particular, a
 /// result that was memoized before a relation grew does not include the new
 /// transitions, so a caller that learns relations has to repeat the call with a
 /// new epoch until the relations no longer change.
-pub(crate) fn saturate<M, R, F>(
+pub(crate) fn saturate<M, R, F, E>(
     manager: &M,
     rec: R,
     level: LevelNo,
@@ -53,11 +57,12 @@ pub(crate) fn saturate<M, R, F>(
     events: &[SaturationEvent<Ref<'_, M::Edge>>],
     epoch: u32,
     relation: &F,
-) -> AllocResult<Own<M::Edge>>
+) -> Result<Own<M::Edge>, E>
 where
     M: LDDManager,
-    R: SatRecursor<M, F>,
-    F: ?Sized + Fn(usize, Ref<'_, M::Edge>) -> AllocResult<Own<M::Edge>>,
+    R: SatRecursor<M, F, E>,
+    F: ?Sized + Fn(usize, Ref<'_, M::Edge>) -> Result<Own<M::Edge>, E>,
+    E: From<OutOfMemory>,
 {
     let levels = events.iter().map(|e| e.top as usize + 1).max().unwrap_or(0);
     let mut events_at = vec![Vec::new(); levels];
@@ -95,7 +100,7 @@ type Children<M> = Vec<(
 
 /// How saturation recurses on the independent sub-problems: one after the
 /// other, or forked onto the worker pool.
-pub(crate) trait SatRecursor<M: LDDManager, F: ?Sized>: Recursor<M> {
+pub(crate) trait SatRecursor<M: LDDManager, F: ?Sized, E>: Recursor<M> {
     /// Saturates the first `len` children of the spine `spine` at `level + 1`.
     fn saturate_children(
         self,
@@ -103,7 +108,7 @@ pub(crate) trait SatRecursor<M: LDDManager, F: ?Sized>: Recursor<M> {
         level: LevelNo,
         spine: Ref<'_, M::Edge>,
         len: usize,
-    ) -> AllocResult<Children<M>>;
+    ) -> Result<Children<M>, E>;
 
     /// Fires the events `events` of `level` on `current`, and returns
     /// `current` united with the successors.
@@ -116,13 +121,14 @@ pub(crate) trait SatRecursor<M: LDDManager, F: ?Sized>: Recursor<M> {
         level: LevelNo,
         current: Ref<'_, M::Edge>,
         events: &[usize],
-    ) -> AllocResult<Own<M::Edge>>;
+    ) -> Result<Own<M::Edge>, E>;
 }
 
-impl<M, F> SatRecursor<M, F> for SequentialRecursor
+impl<M, F, E> SatRecursor<M, F, E> for SequentialRecursor
 where
     M: LDDManager,
-    F: ?Sized + Fn(usize, Ref<'_, M::Edge>) -> AllocResult<Own<M::Edge>>,
+    F: ?Sized + Fn(usize, Ref<'_, M::Edge>) -> Result<Own<M::Edge>, E>,
+    E: From<OutOfMemory>,
 {
     fn saturate_children(
         self,
@@ -130,7 +136,7 @@ where
         level: LevelNo,
         spine: Ref<'_, M::Edge>,
         len: usize,
-    ) -> AllocResult<Children<M>> {
+    ) -> Result<Children<M>, E> {
         sat.saturate_children_seq(self, level, spine, len)
     }
 
@@ -140,23 +146,24 @@ where
         level: LevelNo,
         current: Ref<'_, M::Edge>,
         events: &[usize],
-    ) -> AllocResult<Own<M::Edge>> {
+    ) -> Result<Own<M::Edge>, E> {
         sat.fire_events_seq(self, level, current, events)
     }
 }
 
-impl<M, F> Saturation<'_, M, F>
+impl<M, F, E> Saturation<'_, M, F>
 where
     M: LDDManager,
-    F: ?Sized + Fn(usize, Ref<'_, M::Edge>) -> AllocResult<Own<M::Edge>>,
+    F: ?Sized + Fn(usize, Ref<'_, M::Edge>) -> Result<Own<M::Edge>, E>,
+    E: From<OutOfMemory>,
 {
     /// Returns `N*(q)` for `q` at `level`, memoized on `q` and the epoch.
-    fn saturate<R: SatRecursor<M, F>>(
+    fn saturate<R: SatRecursor<M, F, E>>(
         &self,
         rec: R,
         level: LevelNo,
         q: Ref<'_, M::Edge>,
-    ) -> AllocResult<Own<M::Edge>> {
+    ) -> Result<Own<M::Edge>, E> {
         let manager = self.manager;
         stat!(call LDDOp::Saturate);
 
@@ -217,7 +224,7 @@ where
         level: LevelNo,
         current: Ref<'_, M::Edge>,
         e: usize,
-    ) -> AllocResult<Own<M::Edge>> {
+    ) -> Result<Own<M::Edge>, E> {
         let manager = self.manager;
         let relation = EdgeDropGuard::new(manager, (self.relation)(e, current)?);
         let successors = EdgeDropGuard::new(
@@ -231,17 +238,23 @@ where
                 self.events[e].meta_at_top,
             )?,
         );
-        apply_union(manager, rec, level, current, successors.borrowed())
+        Ok(apply_union(
+            manager,
+            rec,
+            level,
+            current,
+            successors.borrowed(),
+        )?)
     }
 
     /// Returns the node at `level` with the values of `q` and their children
     /// saturated, which is `q` closed under the events below `level`.
-    fn saturate_below<R: SatRecursor<M, F>>(
+    fn saturate_below<R: SatRecursor<M, F, E>>(
         &self,
         rec: R,
         level: LevelNo,
         q: Ref<'_, M::Edge>,
-    ) -> AllocResult<Own<M::Edge>> {
+    ) -> Result<Own<M::Edge>, E> {
         let manager = self.manager;
         let len = spine(manager, q).count();
         let mut children = rec
@@ -257,7 +270,7 @@ where
                     for (_, down) in children {
                         manager.drop_edge(down);
                     }
-                    return Err(err);
+                    return Err(err.into());
                 }
             }
         }
@@ -272,7 +285,7 @@ where
         level: LevelNo,
         current: Ref<'_, M::Edge>,
         events: &[usize],
-    ) -> AllocResult<Own<M::Edge>> {
+    ) -> Result<Own<M::Edge>, E> {
         let manager = self.manager;
         let mut current = EdgeDropGuard::new(manager, manager.clone_edge(current));
         for &e in events {
@@ -282,13 +295,13 @@ where
     }
 
     /// Implements [`SatRecursor::saturate_children`] without splitting.
-    fn saturate_children_seq<R: SatRecursor<M, F>>(
+    fn saturate_children_seq<R: SatRecursor<M, F, E>>(
         &self,
         rec: R,
         level: LevelNo,
         q: Ref<'_, M::Edge>,
         len: usize,
-    ) -> AllocResult<Children<M>> {
+    ) -> Result<Children<M>, E> {
         let mut children = Vec::with_capacity(len);
         for (value, down) in spine(self.manager, q).take(len) {
             match self.saturate(rec, level + 1, down) {
@@ -307,7 +320,8 @@ where
 
 #[cfg(feature = "multi-threading")]
 mod mt {
-    use oxidd_core::util::{AllocResult, Own, Ref};
+    use oxidd_core::error::OutOfMemory;
+    use oxidd_core::util::{Own, Ref};
     use oxidd_core::{HasWorkers, LevelNo};
 
     use oxidd_core::util::EdgeDropGuard;
@@ -335,12 +349,13 @@ mod mt {
     /// Splits the children of a node, and the events of a level, in two halves
     /// that are processed in parallel, until the split depth is reached. The
     /// relation closure is called from every worker, so it must be `Sync`.
-    impl<M, F> SatRecursor<M, F> for ParallelRecursor
+    impl<M, F, E> SatRecursor<M, F, E> for ParallelRecursor
     where
         M: LDDManager + HasWorkers,
         M::Edge: Send + Sync,
         M::InnerNodeValue: Send + Sync,
-        F: ?Sized + Fn(usize, Ref<'_, M::Edge>) -> AllocResult<Own<M::Edge>> + Sync,
+        F: ?Sized + Fn(usize, Ref<'_, M::Edge>) -> Result<Own<M::Edge>, E> + Sync,
+        E: From<OutOfMemory> + Send,
     {
         fn saturate_children(
             self,
@@ -348,7 +363,7 @@ mod mt {
             level: LevelNo,
             spine: Ref<'_, M::Edge>,
             len: usize,
-        ) -> AllocResult<Children<M>> {
+        ) -> Result<Children<M>, E> {
             if Recursor::<M>::should_switch_to_sequential(self) {
                 return sat.saturate_children_seq(SequentialRecursor, level, spine, len);
             }
@@ -369,12 +384,8 @@ mod mt {
                     first.extend(second);
                     Ok(first)
                 }
-                (first, second) => {
-                    let error = match (&first, &second) {
-                        (Err(error), _) | (_, Err(error)) => *error,
-                        _ => unreachable!("one of the halves failed"),
-                    };
-                    for (_, down) in first.into_iter().chain(second).flatten() {
+                (Err(error), other) | (other, Err(error)) => {
+                    for (_, down) in other.into_iter().flatten() {
                         manager.drop_edge(down);
                     }
                     Err(error)
@@ -390,7 +401,7 @@ mod mt {
             level: LevelNo,
             current: Ref<'_, M::Edge>,
             events: &[usize],
-        ) -> AllocResult<Own<M::Edge>> {
+        ) -> Result<Own<M::Edge>, E> {
             if Recursor::<M>::should_switch_to_sequential(self) {
                 return sat.fire_events_seq(SequentialRecursor, level, current, events);
             }
@@ -405,9 +416,18 @@ mod mt {
                 |rec| rec.fire_events(sat, level, current, first),
                 |rec| rec.fire_events(sat, level, current, second),
             );
-            let first = EdgeDropGuard::new(manager, first?);
-            let second = EdgeDropGuard::new(manager, second?);
-            apply_union(manager, self, level, first.borrowed(), second.borrowed())
+            // Guard both halves before propagating an error, so that the
+            // result of the other half is dropped.
+            let first = first.map(|edge| EdgeDropGuard::new(manager, edge));
+            let second = second.map(|edge| EdgeDropGuard::new(manager, edge));
+            let (first, second) = (first?, second?);
+            Ok(apply_union(
+                manager,
+                self,
+                level,
+                first.borrowed(),
+                second.borrowed(),
+            )?)
         }
     }
 }
