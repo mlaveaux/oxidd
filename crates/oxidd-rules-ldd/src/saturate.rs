@@ -43,6 +43,12 @@ use crate::{LDDManager, LDDOp, LDDTerminal, SaturationEvent, make_node, stat};
 /// An error returned by `relation` stops saturation and is returned; running
 /// out of memory is converted into `E`.
 ///
+/// With `progress = Some((max_level, report))`, `report(level, node)` is
+/// called with the node saturation is working on at every `level <=
+/// max_level`, after its children were saturated and after every round of
+/// firing that grew it. At `level` 0, every such node is a subset of the
+/// result, and the nodes reported for one call only grow.
+///
 /// The results are memoized in the apply cache, keyed on `epoch`, which stands
 /// in for the relations: calls with the same `epoch` share their cached
 /// results, so it has to differ whenever the relations differ. In particular, a
@@ -57,6 +63,7 @@ pub(crate) fn saturate<M, R, F, E>(
     events: &[SaturationEvent<Ref<'_, M::Edge>>],
     epoch: u32,
     relation: &F,
+    progress: Option<(LevelNo, &Progress<'_, M>)>,
 ) -> Result<Own<M::Edge>, E>
 where
     M: LDDManager,
@@ -76,9 +83,15 @@ where
         events_at,
         epoch,
         relation,
+        progress,
     };
     saturation.saturate(rec, level, q)
 }
+
+/// Called with a node at a level of at most the given one every time
+/// saturation changes it, see [`saturate`].
+pub(crate) type Progress<'a, M> =
+    dyn for<'r> Fn(LevelNo, Ref<'r, <M as oxidd_core::Manager>::Edge>) + Sync + 'a;
 
 /// The information that stays the same during a whole saturation run.
 pub(crate) struct Saturation<'a, M: LDDManager, F: ?Sized> {
@@ -90,6 +103,8 @@ pub(crate) struct Saturation<'a, M: LDDManager, F: ?Sized> {
     epoch: u32,
     /// Returns the relation of an event, see [`saturate`].
     relation: &'a F,
+    /// Reports the nodes at the levels up to the given one as they grow.
+    progress: Option<(LevelNo, &'a Progress<'a, M>)>,
 }
 
 /// The `(value, saturated child)` pairs of a node, in spine order.
@@ -185,6 +200,7 @@ where
         }
 
         let mut current = EdgeDropGuard::new(manager, self.saturate_below(rec, level, q)?);
+        self.report(level, current.borrowed());
         let events_here = &self.events_at[level as usize];
         if !events_here.is_empty() {
             // Fire the events of this level until nothing changes, saturating
@@ -199,10 +215,12 @@ where
                 if current.borrowed() == before.borrowed() {
                     break;
                 }
+                self.report(level, current.borrowed());
                 current = EdgeDropGuard::new(
                     manager,
                     self.saturate_below(rec, level, current.borrowed())?,
                 );
+                self.report(level, current.borrowed());
             }
         }
 
@@ -214,6 +232,16 @@ where
             (&[result.borrowed()], &[]),
         );
         Ok(result)
+    }
+
+    /// Calls the progress report with `node` at `level`, if it asks for that
+    /// level.
+    fn report(&self, level: LevelNo, node: Ref<'_, M::Edge>) {
+        if let Some((max_level, report)) = self.progress
+            && level <= max_level
+        {
+            report(level, node);
+        }
     }
 
     /// Fires event `e` (of `level`) on `current` and returns `current` united

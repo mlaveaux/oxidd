@@ -402,7 +402,42 @@ macro_rules! ldd_function_methods {
             {
                 use ::oxidd_core::function::Function;
                 self.with_manager_shared(|manager, _| {
-                    Self::saturate_edge(manager, 0, self, events, epoch, relation)
+                    Self::saturate_edge(manager, 0, self, events, epoch, relation, None)
+                })
+            }
+
+            /// Like [`saturate`][Self::saturate], and calls `progress(manager,
+            /// level, node)` with the node that saturation works on at every
+            /// `level <= max_level`, after its children were saturated and
+            /// after every round of firing that grew it. At level 0, every such
+            /// node is a subset of the result, and they only grow. It can be
+            /// called from any worker.
+            pub fn saturate_with_progress<F, E, P>(
+                &self,
+                events: &[$crate::ldd::SaturationEvent],
+                epoch: u32,
+                relation: F,
+                max_level: ::oxidd_core::LevelNo,
+                progress: P,
+            ) -> ::std::result::Result<Self, E>
+            where
+                F: for<'id> Fn(
+                        &<Self as ::oxidd_core::function::Function>::Manager<'id>,
+                        usize,
+                        &Self,
+                    ) -> ::std::result::Result<Self, E>
+                    + $crate::util::MaybeSync,
+                P: for<'id> Fn(
+                        &<Self as ::oxidd_core::function::Function>::Manager<'id>,
+                        ::oxidd_core::LevelNo,
+                        &Self,
+                    ) + Sync,
+                E: ::std::convert::From<::oxidd_core::error::OutOfMemory> + $crate::util::MaybeSend,
+            {
+                use ::oxidd_core::function::Function;
+                self.with_manager_shared(|manager, _| {
+                    let progress = |level: ::oxidd_core::LevelNo, node: &Self| progress(manager, level, node);
+                    Self::saturate_edge(manager, 0, self, events, epoch, relation, Some((max_level, &progress)))
                 })
             }
 
@@ -417,6 +452,10 @@ macro_rules! ldd_function_methods {
                 events: &[$crate::ldd::SaturationEvent],
                 epoch: u32,
                 relation: F,
+                progress: ::std::option::Option<(
+                    ::oxidd_core::LevelNo,
+                    &(dyn Fn(::oxidd_core::LevelNo, &Self) + Sync + '_),
+                )>,
             ) -> ::std::result::Result<Self, E>
             where
                 F: Fn(
@@ -442,10 +481,18 @@ macro_rules! ldd_function_methods {
                     let relation = relation(manager, e, &node)?;
                     Ok(manager.clone_edge(relation.as_edge(manager)))
                 };
+                let report = progress.map(|(max_level, report)| {
+                    (max_level, move |level: ::oxidd_core::LevelNo, node: ::oxidd_core::util::Ref<'_, _>| {
+                        report(level, &Self::from_edge_ref(manager, node))
+                    })
+                });
+                let report = report
+                    .as_ref()
+                    .map(|(max_level, report)| (*max_level, report as &(dyn for<'r> Fn(::oxidd_core::LevelNo, ::oxidd_core::util::Ref<'r, _>) + Sync)));
                 let set = set.as_edge(manager);
                 Ok(Self(FunctionInner::from_edge(
                     manager,
-                    FunctionInner::saturate_edge(manager, level, set, &events, epoch, &relation)?,
+                    FunctionInner::saturate_edge(manager, level, set, &events, epoch, &relation, report)?,
                 )))
             }
 

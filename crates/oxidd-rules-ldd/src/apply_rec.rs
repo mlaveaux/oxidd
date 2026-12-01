@@ -1775,6 +1775,10 @@ where
         events: &[SaturationEvent<Ref<'_, EdgeOfFunc<'id, Self>>>],
         epoch: u32,
         relation: &Rel,
+        progress: Option<(
+            LevelNo,
+            &(dyn for<'r> Fn(LevelNo, Ref<'r, EdgeOfFunc<'id, Self>>) + Sync + '_),
+        )>,
     ) -> Result<OwnEdgeOfFunc<'id, Self>, E>
     where
         Rel: ?Sized
@@ -1789,6 +1793,7 @@ where
             events,
             epoch,
             relation,
+            progress,
         )
     }
 }
@@ -2071,6 +2076,10 @@ pub mod mt {
             events: &[SaturationEvent<Ref<'_, EdgeOfFunc<'id, Self>>>],
             epoch: u32,
             relation: &Rel,
+            progress: Option<(
+                LevelNo,
+                &(dyn for<'r> Fn(LevelNo, Ref<'r, EdgeOfFunc<'id, Self>>) + Sync + '_),
+            )>,
         ) -> Result<OwnEdgeOfFunc<'id, Self>, E>
         where
             INodeValOfFunc<'id, Self>: Send + Sync,
@@ -2088,6 +2097,7 @@ pub mod mt {
                     events,
                     epoch,
                     relation,
+                    progress,
                 )
             };
             // Enter the pool once, so that saturation and every call of
