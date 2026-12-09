@@ -6,7 +6,7 @@ use std::io;
 use std::iter::FusedIterator;
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, align_of};
-use std::ops::Range;
+use std::ops::{DerefMut, Range};
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 // the type aliases that only depend on the `DiagramInfo` (and `'id`) instead.
 use arcslab::{AtomicRefCounted, PageSizeInfo};
 use derive_where::derive_where;
+use equivalent::Equivalent;
 use fixedbitset::FixedBitSet;
-use parking_lot::{Mutex, MutexGuard};
 
 use oxidd_core::error::DuplicateVarName;
 use oxidd_core::function::{EdgeOfFunc, OwnEdgeOfFunc};
@@ -28,12 +28,10 @@ use oxidd_core::{
 use crate::DiagramInfo;
 use crate::node::NodeBase;
 use crate::terminal_manager::TerminalManager;
+use crate::util::sharded::{
+    Entry, Shard, Sharded, ShardedGuard, Shards, ShardsIter, Table, TakenShards,
+};
 use crate::util::{Invariant, TryLock, VarLevelMap, rwlock::RwLock};
-
-#[cfg(not(feature = "hugealloc"))]
-type RawTable<T> = linear_hashtbl::raw::RawTable<T, usize>;
-#[cfg(feature = "hugealloc")]
-type RawTable<T> = linear_hashtbl::raw::RawTable<T, usize, hugealloc::HugeAlloc>;
 
 // === Manager & Edges =========================================================
 
@@ -101,7 +99,10 @@ unsafe impl<DI: DiagramInfo> Sync for Edge<'_, DI> {}
 
 #[repr(C)]
 pub struct Manager<'id, DI: DiagramInfo> {
-    unique_table: Vec<Mutex<LevelViewSet<'id, DI>>>,
+    unique_table: Vec<Level<'id, DI>>,
+    /// Number of shards per level of `unique_table`, see
+    /// [`crate::util::sharded::shard_count()`]
+    shards_per_level: usize,
     var_level_map: VarLevelMap,
     var_name_map: VarNameMap,
     data: ManuallyDrop<DI::ManagerData<'id>>,
@@ -129,7 +130,7 @@ impl<'id, DI: DiagramInfo> Drop for Manager<'id, DI> {
 
             let unique_table = std::mem::take(&mut self.unique_table);
             for level in unique_table {
-                for edge in level.into_inner().0 {
+                for edge in level.into_inner() {
                     let edge = ManuallyDrop::into_inner(edge);
                     unsafe { Self::drop_edge_from_unique_table(edge) };
                 }
@@ -148,8 +149,12 @@ impl<'id, DI: DiagramInfo> StoreInner<'id, DI> {
         data: DI::ManagerData<'id>,
         workers: oxidd_core::util::Workers,
     ) {
+        let shards_per_level = crate::util::sharded::shard_count(
+            oxidd_core::WorkerPool::current_num_threads(&workers),
+        );
         let data = RwLock::new(Manager {
             unique_table: Vec::new(),
+            shards_per_level,
             var_level_map: VarLevelMap::new(),
             var_name_map: VarNameMap::new(),
             data: ManuallyDrop::new(data),
@@ -546,16 +551,12 @@ unsafe impl<'id, DI: DiagramInfo> oxidd_core::Manager for Manager<'id, DI> {
         children: impl IntoIterator<Item = Own<Self::Edge>>,
         value: Self::InnerNodeValue,
     ) -> AllocResult<Own<Self::Edge>> {
-        let guard = oxidd_core::util::InnerNodeDropGuard::new(
-            self,
-            <DI::InnerNode<'id> as InnerNode<Self::Edge>>::new(level, children, value),
-        );
+        let node = <DI::InnerNode<'id> as InnerNode<Self::Edge>>::new(level, children, value);
         let res = {
-            let mut view = oxidd_core::Manager::level(self, level);
-            let node = guard.into_node();
-            // SAFETY: `node`'s level and `view`'s level match
-            unsafe { oxidd_core::LevelView::get_or_insert_unchecked(&mut view, node) }
-        }; // The level lock is released here.
+            // Lock only the shard of the level that the node hashes to
+            let entry = self.unique_table[level as usize].lock_entry(&NodeKey(&node));
+            get_or_insert_entry(entry, self.store(), node)
+        }; // The shard lock is released here.
         self.maybe_auto_gc();
         res
     }
@@ -590,19 +591,20 @@ unsafe impl<'id, DI: DiagramInfo> oxidd_core::Manager for Manager<'id, DI> {
         let Some(set) = self.unique_table.get(level as usize) else {
             return false;
         };
-        let mut set = set.lock();
+        let entry = set.lock_entry(&NodePtrKey(node));
 
         // Read the reference count again: Another thread may have created an
-        // edge between our `node.release()` call and `set.lock()`.
+        // edge between our `node.release()` call and `set.lock_entry()`.
         let rc = node.load_rc(Acquire);
         debug_assert_ne!(rc, 0);
         if rc != 1 {
             return false;
         }
 
-        let Some(edge) = set.remove(node) else {
+        let Entry::Occupied(entry) = entry else {
             return false;
         };
+        let edge = ManuallyDrop::into_inner(entry.remove());
 
         // SAFETY: Since `rc` is 1, this is the last reference. We use `Acquire`
         // order above and `Release` order when decrementing reference counters,
@@ -637,8 +639,9 @@ unsafe impl<'id, DI: DiagramInfo> oxidd_core::Manager for Manager<'id, DI> {
         self.data.pre_reorder(self);
         DI::ManagerData::<'id>::pre_reorder_mut(self);
 
+        let shards = self.shards_per_level;
         self.unique_table
-            .resize_with(new_len as usize, || Mutex::new(LevelViewSet::default()));
+            .resize_with(new_len as usize, || Level::new(shards));
         self.var_level_map.extend(additional);
         self.var_name_map.add_unnamed(additional);
 
@@ -667,8 +670,9 @@ unsafe impl<'id, DI: DiagramInfo> oxidd_core::Manager for Manager<'id, DI> {
             // a `String` panics. This way, we ensure that the manager's state
             // remains consistent.
             let new_len = this.var_name_map.len();
+            let shards = this.shards_per_level;
             this.unique_table
-                .resize_with(new_len as usize, || Mutex::new(LevelViewSet::default()));
+                .resize_with(new_len as usize, || Level::new(shards));
             this.var_level_map.extend((new_len - len) as VarNo);
 
             debug_assert_eq!(new_len as usize, this.unique_table.len());
@@ -704,8 +708,9 @@ unsafe impl<'id, DI: DiagramInfo> oxidd_core::Manager for Manager<'id, DI> {
         DI::ManagerData::<'id>::pre_reorder_mut(self);
 
         let n = map.len();
+        let shards = self.shards_per_level;
         self.unique_table
-            .resize_with(n as usize, || Mutex::new(LevelViewSet::default()));
+            .resize_with(n as usize, || Level::new(shards));
         self.var_level_map.extend(n);
         self.var_name_map = map;
 
@@ -895,7 +900,7 @@ pub struct LevelIter<'a, 'id, DI: DiagramInfo> {
     allow_node_removal: bool,
     level_front: LevelNo,
     level_back: LevelNo,
-    it: std::slice::Iter<'a, Mutex<LevelViewSet<'id, DI>>>,
+    it: std::slice::Iter<'a, Level<'id, DI>>,
 }
 
 impl<'a, 'id, DI: DiagramInfo> Iterator for LevelIter<'a, 'id, DI> {
@@ -931,7 +936,7 @@ impl<'id, DI: DiagramInfo> ExactSizeIterator for LevelIter<'_, 'id, DI> {
 impl<'a, 'id, DI: DiagramInfo> FusedIterator for LevelIter<'a, 'id, DI>
 where
     DI: DiagramInfo,
-    std::slice::Iter<'a, Mutex<LevelViewSet<'id, DI>>>: FusedIterator,
+    std::slice::Iter<'a, Level<'id, DI>>: FusedIterator,
 {
 }
 
@@ -979,53 +984,131 @@ impl<DI: DiagramInfo> oxidd_core::Edge for Edge<'_, DI> {
 /// reference inner nodes.
 ///
 /// Because a [`LevelViewSet`] on its own is not sufficient to drop nodes
-/// accordingly, this will simply leak all contained edges, not calling the
-/// `Edge`'s `Drop` implementation.
-struct LevelViewSet<'id, DI: DiagramInfo>(RawTable<ManuallyDrop<Own<Edge<'id, DI>>>>);
+/// accordingly, this will simply leak all contained edges. The edges are
+/// wrapped in [`ManuallyDrop`], so `Own`'s `Drop` implementation is never
+/// called on them.
+type LevelViewSet<'id, DI> = Table<UniqueEdge<'id, DI>>;
 
-impl<'id, DI: DiagramInfo> LevelViewSet<'id, DI> {
+/// An edge stored in the unique table, see [`LevelViewSet`]
+type UniqueEdge<'id, DI> = ManuallyDrop<Own<Edge<'id, DI>>>;
+
+/// Unique table of one level, split into shards (each a [`LevelViewSet`]) by
+/// node hash. Creating a node locks only its shard; a [`LevelView`] locks all
+/// of them.
+type Level<'id, DI> = Sharded<UniqueEdge<'id, DI>, <DI as DiagramInfo>::Hasher>;
+
+/// All shards of a level, locked
+type LockedLevel<'a, 'id, DI> = ShardedGuard<'a, UniqueEdge<'id, DI>, <DI as DiagramInfo>::Hasher>;
+
+/// All shards of a level, taken out of the unique table
+type TakenLevel<'id, DI> = TakenShards<UniqueEdge<'id, DI>, <DI as DiagramInfo>::Hasher>;
+
+// --- Unique table keys -------------------------------------------------------
+//
+// Every key hashes like the node it identifies (i.e., like the node's `Hash`
+// implementation), such that all keys for a node agree on its hash.
+
+/// Key for the node with `children` and `value`
+struct NodeParts<'a, 'b, 'id, DI: DiagramInfo> {
+    children: &'a [Ref<'b, Edge<'id, DI>>],
+    value: &'a DI::InnerNodeValue,
+}
+
+impl<DI: DiagramInfo> Hash for NodeParts<'_, '_, '_, DI> {
     #[inline]
-    fn hash_node(node: &DI::InnerNode<'id>) -> u64 {
-        let mut hasher = DI::Hasher::default();
-        node.hash(&mut hasher);
-        hasher.finish()
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Same as the nodes' `Hash` implementation
+        crate::util::hash_children(self.children, state);
+        self.value.hash(state);
     }
+}
 
-    /// Get the number of nodes on this level
+impl<'id, DI: DiagramInfo> Equivalent<UniqueEdge<'id, DI>> for NodeParts<'_, '_, 'id, DI> {
     #[inline]
-    fn len(&self) -> usize {
-        self.0.len()
+    fn equivalent(&self, edge: &UniqueEdge<'id, DI>) -> bool {
+        // SAFETY: The unique table only contains untagged edges referencing
+        // inner nodes.
+        let node = unsafe { Edge::inner_node_unchecked(edge.borrowed()) };
+        node.children().len() == self.children.len()
+            && node.children().zip(self.children).all(|(a, b)| a == *b)
+            && node.value() == self.value
     }
+}
 
-    /// Reserve space for `additional` nodes on this level
+/// Key for a node equal to the given one
+struct NodeKey<'a, N>(&'a N);
+
+impl<N: Hash> Hash for NodeKey<'_, N> {
     #[inline]
-    fn reserve(&mut self, additional: usize) {
-        // SAFETY: The hash table only contains untagged edges referencing inner
-        // nodes.
-        self.0.reserve(additional)
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
     }
+}
 
+impl<'id, DI: DiagramInfo> Equivalent<UniqueEdge<'id, DI>> for NodeKey<'_, DI::InnerNode<'id>> {
+    #[inline]
+    fn equivalent(&self, edge: &UniqueEdge<'id, DI>) -> bool {
+        // SAFETY: The unique table only contains untagged edges referencing
+        // inner nodes.
+        *unsafe { Edge::inner_node_unchecked(edge.borrowed()) } == *self.0
+    }
+}
+
+/// Key for exactly the given node (referential equality, not just an equal
+/// node)
+struct NodePtrKey<'a, N>(&'a N);
+
+impl<N: Hash> Hash for NodePtrKey<'_, N> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl<'id, DI: DiagramInfo> Equivalent<UniqueEdge<'id, DI>> for NodePtrKey<'_, DI::InnerNode<'id>> {
+    #[inline]
+    fn equivalent(&self, edge: &UniqueEdge<'id, DI>) -> bool {
+        std::ptr::eq(edge.raw().0.as_ptr().cast(), self.0)
+    }
+}
+
+// --- Unique table operations -------------------------------------------------
+
+/// Get an edge for `node` from `entry` (the entry of `node`)
+///
+/// If `node` is not yet present in the table, it is added to `store` and
+/// inserted into the table.
+#[inline(always)]
+fn get_or_insert_entry<'id, DI: DiagramInfo, T: DerefMut<Target = LevelViewSet<'id, DI>>>(
+    entry: Entry<T>,
+    store: &StoreSlab<'id, DI>,
+    node: DI::InnerNode<'id>,
+) -> AllocResult<Own<Edge<'id, DI>>> {
+    match entry {
+        Entry::Occupied(entry) => {
+            node.drop_with(Manager::<'id, DI>::drop_edge_common);
+            let edge = entry.get().borrowed();
+            // SAFETY: All edges in the table are untagged and refer to inner
+            // nodes.
+            Ok(unsafe { Edge::clone_inner_unchecked(edge) })
+        }
+        Entry::Vacant(entry) => {
+            let [e1, e2] = add_node(store, node)?;
+            entry.insert(ManuallyDrop::new(e1));
+            Ok(e2)
+        }
+    }
+}
+
+/// Node-specific operations on all shards of a level, locked or taken
+impl<'id, DI: DiagramInfo, S: Shard<Elem = UniqueEdge<'id, DI>>> Shards<S, DI::Hasher> {
     #[inline]
     fn get(
         &self,
         children: &[Ref<'_, Edge<'id, DI>>],
         value: &DI::InnerNodeValue,
     ) -> Option<Ref<'_, Edge<'id, DI>>> {
-        let mut hasher = DI::Hasher::default();
-        crate::util::hash_children(children, &mut hasher);
-        value.hash(&mut hasher);
-        let hash = hasher.finish();
-
-        let edge = self.0.get(hash, move |edge| {
-            let edge = edge.borrowed();
-            // SAFETY: The hash table only contains untagged edges referencing
-            // inner nodes.
-            let node = unsafe { Edge::inner_node_unchecked(edge) };
-            node.children().len() == children.len()
-                && node.children().zip(children).all(|(a, b)| a == *b)
-                && node.value() == value
-        })?;
-        Some(edge.borrowed())
+        Some(self.find(&NodeParts { children, value })?.borrowed())
     }
 
     /// Insert the given edge, assuming that the referenced node is already
@@ -1065,14 +1148,8 @@ impl<'id, DI: DiagramInfo> LevelViewSet<'id, DI> {
             node.assert_level_matches(expected_level);
         }
 
-        let hash = Self::hash_node(node);
-        // SAFETY (next 2): The hash table only contains untagged edges
-        // referencing inner nodes.
-        match self
-            .0
-            .find_or_find_insert_slot(hash, |e| std::ptr::eq(e.raw().0.as_ptr().cast(), node))
-        {
-            Ok(_) => {
+        match self.entry(&NodePtrKey(node)) {
+            Entry::Occupied(_) => {
                 // We need to drop `edge`. This simply amounts to decrementing
                 // the reference counter, since there is still one edge
                 // referencing `node` stored in here.
@@ -1083,11 +1160,8 @@ impl<'id, DI: DiagramInfo> LevelViewSet<'id, DI> {
 
                 false
             }
-            Err(slot) => {
-                // SAFETY: `slot` was returned by `find_or_find_insert_slot`.
-                // We have exclusive access to the hash table and did not modify
-                // it in between.
-                unsafe { self.0.insert_in_slot_unchecked(hash, slot, edge) };
+            Entry::Vacant(entry) => {
+                entry.insert(edge);
                 true
             }
         }
@@ -1103,32 +1177,8 @@ impl<'id, DI: DiagramInfo> LevelViewSet<'id, DI> {
         node: DI::InnerNode<'id>,
         store: &StoreSlab<'id, DI>,
     ) -> AllocResult<Own<Edge<'id, DI>>> {
-        let hash = Self::hash_node(&node);
-        match self.0.find_or_find_insert_slot(hash, |edge| {
-            // SAFETY: The hash table only contains untagged edges referencing
-            // inner nodes.
-            *unsafe { Edge::inner_node_unchecked(edge.borrowed()) } == node
-        }) {
-            Ok(slot) => {
-                node.drop_with(Manager::<'id, DI>::drop_edge_common);
-                // SAFETY: `slot` was returned by `find_or_find_insert_slot`. We
-                // have exclusive access to the hash table and
-                // did not modify it in between.
-                let edge = unsafe { self.0.get_at_slot_unchecked(slot) }.borrowed();
-                // SAFETY: All edges in the table are untagged and refer to
-                // inner nodes.
-                Ok(unsafe { Edge::clone_inner_unchecked(edge) })
-            }
-            Err(slot) => {
-                let [e1, e2] = add_node(store, node)?;
-                let e1 = ManuallyDrop::new(e1);
-                // SAFETY: `slot` was returned by `find_or_find_insert_slot`.
-                // We have exclusive access to the hash table and did not modify
-                // it in between.
-                unsafe { self.0.insert_in_slot_unchecked(hash, slot, e1) };
-                Ok(e2)
-            }
-        }
+        let entry = self.entry(&NodeKey(&node));
+        get_or_insert_entry(entry, store, node)
     }
 
     /// Perform garbage collection, i.e. remove all nodes without references
@@ -1138,7 +1188,7 @@ impl<'id, DI: DiagramInfo> LevelViewSet<'id, DI> {
     /// reference count is not materialized (apply cache implementations exploit
     /// this).
     unsafe fn gc(&mut self) {
-        self.0.retain(
+        self.retain(
             |edge| {
                 let edge = edge.borrowed();
                 // SAFETY: All edges in unique tables are untagged and point to
@@ -1155,20 +1205,6 @@ impl<'id, DI: DiagramInfo> LevelViewSet<'id, DI> {
                 unsafe { Manager::<DI>::force_drop_edge(edge) };
             },
         );
-    }
-
-    /// Remove `node` from the level view
-    ///
-    /// Note that `node` must refer to the node in the node store, this method
-    /// uses referential equality.
-    ///
-    /// Returns the edge from the unique table entry if `node` was found.
-    #[inline]
-    fn remove(&mut self, node: &DI::InnerNode<'id>) -> Option<Own<Edge<'id, DI>>> {
-        let edge = self.0.remove_entry(Self::hash_node(node), |e| {
-            std::ptr::eq(e.raw().0.as_ptr().cast(), node)
-        })?;
-        Some(ManuallyDrop::into_inner(edge))
     }
 
     /// Remove the node referenced by `edge` if it is contained in this level
@@ -1195,9 +1231,10 @@ impl<'id, DI: DiagramInfo> LevelViewSet<'id, DI> {
             return false;
         }
 
-        let Some(edge) = self.remove(node) else {
+        let Entry::Occupied(entry) = self.entry(&NodePtrKey(node)) else {
             return false;
         };
+        let edge = ManuallyDrop::into_inner(entry.remove());
 
         std::sync::atomic::fence(Acquire);
 
@@ -1209,19 +1246,6 @@ impl<'id, DI: DiagramInfo> LevelViewSet<'id, DI> {
 
         true
     }
-
-    /// Iterate over all edges pointing to nodes in the set
-    #[inline]
-    fn iter(&self) -> LevelViewIter<'_, 'id, DI> {
-        LevelViewIter(self.0.iter())
-    }
-}
-
-impl<DI: DiagramInfo> Default for LevelViewSet<'_, DI> {
-    #[inline]
-    fn default() -> Self {
-        Self(Default::default())
-    }
 }
 
 /// Level view provided by the unique table
@@ -1232,7 +1256,7 @@ pub struct LevelView<'a, 'id, DI: DiagramInfo> {
     /// (i.e., there are no "weak" edges).
     allow_node_removal: bool,
     level: LevelNo,
-    set: MutexGuard<'a, LevelViewSet<'id, DI>>,
+    set: LockedLevel<'a, 'id, DI>,
 }
 
 unsafe impl<'a, 'id, DI: DiagramInfo> oxidd_core::LevelView<Edge<'id, DI>, DI::InnerNode<'id>>
@@ -1295,7 +1319,7 @@ unsafe impl<'a, 'id, DI: DiagramInfo> oxidd_core::LevelView<Edge<'id, DI>, DI::I
     ) -> AllocResult<Own<Edge<'id, DI>>> {
         // No need to check if the children of `node` are stored in `self.store`
         // due to lifetime restrictions.
-        LevelViewSet::get_or_insert(&mut *self.set, node, self.store)
+        self.set.get_or_insert(node, self.store)
     }
 
     #[inline]
@@ -1325,12 +1349,12 @@ unsafe impl<'a, 'id, DI: DiagramInfo> oxidd_core::LevelView<Edge<'id, DI>, DI::I
     #[inline]
     unsafe fn swap(&mut self, other: &mut Self) {
         self.var_level_map.swap_levels(self.level, other.level);
-        std::mem::swap(&mut *self.set, &mut *other.set);
+        self.set.swap(&mut other.set);
     }
 
     #[inline]
     fn iter(&self) -> Self::Iterator<'_> {
-        self.set.iter()
+        LevelViewIter(self.set.iter())
     }
 
     #[inline(always)]
@@ -1340,7 +1364,7 @@ unsafe impl<'a, 'id, DI: DiagramInfo> oxidd_core::LevelView<Edge<'id, DI>, DI::I
                 store: self.store,
                 var_level_map: self.var_level_map,
                 level: self.level,
-                set: std::mem::take(&mut self.set),
+                set: self.set.take(),
             })
         } else {
             None
@@ -1360,7 +1384,7 @@ pub struct TakenLevelView<'a, 'id, DI: DiagramInfo> {
     store: &'a StoreSlab<'id, DI>,
     var_level_map: &'a VarLevelMap,
     level: LevelNo,
-    set: LevelViewSet<'id, DI>,
+    set: TakenLevel<'id, DI>,
 }
 
 unsafe impl<'id, DI: DiagramInfo> oxidd_core::LevelView<Edge<'id, DI>, DI::InnerNode<'id>>
@@ -1447,12 +1471,12 @@ unsafe impl<'id, DI: DiagramInfo> oxidd_core::LevelView<Edge<'id, DI>, DI::Inner
     #[inline]
     unsafe fn swap(&mut self, other: &mut Self) {
         self.var_level_map.swap_levels(self.level, other.level);
-        std::mem::swap(&mut self.set, &mut other.set);
+        self.set.swap(&mut other.set);
     }
 
     #[inline]
     fn iter(&self) -> Self::Iterator<'_> {
-        self.set.iter()
+        LevelViewIter(self.set.iter())
     }
 
     #[inline(always)]
@@ -1461,14 +1485,14 @@ unsafe impl<'id, DI: DiagramInfo> oxidd_core::LevelView<Edge<'id, DI>, DI::Inner
             store: self.store,
             var_level_map: self.var_level_map,
             level: self.level,
-            set: std::mem::take(&mut self.set),
+            set: self.set.take(),
         })
     }
 }
 
 impl<'id, DI: DiagramInfo> Drop for TakenLevelView<'_, 'id, DI> {
     fn drop(&mut self) {
-        for edge in self.set.0.drain() {
+        for edge in self.set.drain() {
             let edge = ManuallyDrop::into_inner(edge);
             // SAFETY: `edge` is untagged and points to an inner node, the type
             // parameters match
@@ -1481,7 +1505,7 @@ impl<'id, DI: DiagramInfo> Drop for TakenLevelView<'_, 'id, DI> {
 
 /// Iterator over entries (as [`Edge`]s) of a level view
 pub struct LevelViewIter<'a, 'id, DI: DiagramInfo>(
-    linear_hashtbl::raw::Iter<'a, ManuallyDrop<Own<Edge<'id, DI>>>>,
+    ShardsIter<linear_hashtbl::raw::Iter<'a, UniqueEdge<'id, DI>, usize>>,
 );
 
 impl<'a, 'id, DI: DiagramInfo> Iterator for LevelViewIter<'a, 'id, DI> {
@@ -1504,12 +1528,7 @@ impl<'a, 'id, DI: DiagramInfo> ExactSizeIterator for LevelViewIter<'a, 'id, DI> 
         self.0.len()
     }
 }
-impl<'a, 'id, DI> FusedIterator for LevelViewIter<'a, 'id, DI>
-where
-    DI: DiagramInfo,
-    linear_hashtbl::raw::Iter<'a, Edge<'id, DI>, u32>: FusedIterator,
-{
-}
+impl<'a, 'id, DI: DiagramInfo> FusedIterator for LevelViewIter<'a, 'id, DI> {}
 
 // === Node Set ================================================================
 

@@ -647,7 +647,9 @@ version = "0.8.0"
 dependencies = [
  "allocator-api2",
  "arcslab",
+ "crossbeam-utils",
  "derive-where",
+ "equivalent",
  "fixedbitset",
  "hugealloc",
  "linear-hashtbl",

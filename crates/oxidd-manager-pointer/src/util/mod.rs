@@ -3,6 +3,7 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod rwlock;
+pub(crate) mod sharded;
 mod var_level_map;
 pub use var_level_map::VarLevelMap;
 
