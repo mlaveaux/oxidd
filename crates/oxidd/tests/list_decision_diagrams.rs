@@ -1000,3 +1000,314 @@ fn union_cube_matches_naive_t1() -> AllocResult<()> {
 fn union_cube_matches_naive_t2() -> AllocResult<()> {
     union_cube_matches_naive(2)
 }
+
+/// The definition of [`LDDFunction::saturate_predecessors()`]: the least
+/// fixpoint `μX. set ∪ (constraint ∩ pre(X))` over all events.
+fn naive_saturate_predecessors(
+    set: &Vectors,
+    constraint: &Vectors,
+    events: &[(Vectors, Vec<LevelNo>, Vec<LevelNo>)],
+) -> Vectors {
+    let mut result = set.clone();
+    loop {
+        let mut next = result.clone();
+        for (rel, read, write) in events {
+            next.extend(naive_predecessors(&result, rel, read, write, constraint));
+        }
+        if next == result {
+            return result;
+        }
+        result = next;
+    }
+}
+
+fn saturate_predecessors_matches_naive(threads: u32) -> AllocResult<()> {
+    let mref = setup(threads);
+    mref.with_manager_shared(|manager| {
+        let sets = representative_sets(N);
+        let ldds: Vec<_> = sets
+            .iter()
+            .map(|set| from_vectors(manager, set))
+            .collect::<AllocResult<_>>()?;
+
+        let mut events = Vec::new();
+        for (read, write) in configurations(N) {
+            if read.is_empty() && write.is_empty() {
+                continue;
+            }
+            for rel in representative_relations(&read, &write) {
+                events.push((rel, read.clone(), write.clone()));
+            }
+        }
+
+        // Every event on its own, and groups of events with different `top`
+        // levels, so that saturating a node fires events of several levels.
+        let mut groups: Vec<Vec<_>> = events.iter().map(|e| vec![e.clone()]).collect();
+        for stride in [7, 13] {
+            for start in 0..stride {
+                groups.push(
+                    events
+                        .iter()
+                        .skip(start)
+                        .step_by(stride)
+                        .take(4)
+                        .cloned()
+                        .collect(),
+                );
+            }
+        }
+
+        for (epoch, group) in groups.iter().enumerate() {
+            let (events, relations): (Vec<_>, Vec<_>) = group
+                .iter()
+                .map(|(rel, read, write)| saturation_event(manager, rel, read, write))
+                .collect::<AllocResult<Vec<_>>>()?
+                .into_iter()
+                .unzip();
+            for (set, set_ldd) in sets.iter().zip(&ldds) {
+                for (constraint, constraint_ldd) in sets.iter().zip(&ldds) {
+                    let result = set_ldd.saturate_predecessors(
+                        constraint_ldd,
+                        &events,
+                        epoch as u32,
+                        |_, e, _, _| AllocResult::Ok(relations[e].clone()),
+                    )?;
+                    let expected = naive_saturate_predecessors(set, constraint, group);
+                    assert_eq!(
+                        to_vectors(&result),
+                        expected,
+                        "saturate_predecessors {set:?} within {constraint:?} under {group:?}"
+                    );
+                    assert!(result == from_vectors(manager, &expected)?);
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn saturate_predecessors_matches_naive_t1() -> AllocResult<()> {
+    saturate_predecessors_matches_naive(1)
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn saturate_predecessors_matches_naive_t2() -> AllocResult<()> {
+    saturate_predecessors_matches_naive(2)
+}
+
+#[test]
+fn saturate_predecessors_reaches_fixpoint() -> AllocResult<()> {
+    // A counter at position 1 that increments up to 4, and a second event at
+    // position 0 that flips 0 -> 1 once the counter reached 4.
+    let mref = setup(1);
+    mref.with_manager_shared(|manager| {
+        let inc = (0..4).map(|i| vec![i, i + 1]).collect::<Vectors>();
+        let flip = Vectors::from([vec![0, 1, 4]]);
+        let (events, relations): (Vec<_>, Vec<_>) = [
+            saturation_event(manager, &inc, &[1], &[1])?,
+            saturation_event(manager, &flip, &[0, 1], &[0])?,
+        ]
+        .into_iter()
+        .unzip();
+        let relation = |e: usize| AllocResult::Ok(relations[e].clone());
+
+        // Target is outside the constraint, and `[0, 1, 0]` is omitted from the
+        // constraint so `[0, 0, 0]` cannot reach the target through it.
+        let target = from_vectors(manager, [[1, 4, 0]])?;
+        let constraint = from_vectors(manager, [[0, 0, 0], [0, 2, 0], [0, 3, 0], [0, 4, 0]])?;
+        let result = target.saturate_predecessors(&constraint, &events, 0, |_, e, _, _| {
+            relation(e)
+        })?;
+
+        let expected = Vectors::from([vec![0, 2, 0], vec![0, 3, 0], vec![0, 4, 0], vec![1, 4, 0]]);
+        assert_eq!(to_vectors(&result), expected);
+
+        // The same epoch reuses the cached results
+        assert!(
+            target.saturate_predecessors(&constraint, &events, 0, |_, e, _, _| relation(e))?
+                == result
+        );
+        // Without events, the set is returned unchanged
+        assert!(
+            target.saturate_predecessors(&constraint, &[], 1, |_, e, _, _| relation(e))? == target
+        );
+        // With an empty constraint, the set is returned unchanged
+        let empty = LDDFunction::empty_set(manager);
+        assert!(
+            target.saturate_predecessors(&empty, &events, 0, |_, e, _, _| relation(e))? == target
+        );
+        // With an empty target set, the result is empty
+        assert!(
+            empty.saturate_predecessors(&constraint, &events, 0, |_, e, _, _| relation(e))?
+                == empty
+        );
+        // Different events under a new epoch do not collide with earlier cache
+        // entries
+        assert!(
+            target.saturate_predecessors(&constraint, &events[..1], 2, |_, e, _, _| relation(e))?
+                == target
+        );
+        Ok(())
+    })
+}
+
+/// A counter at position 1 that increments up to 4 and a flip at position 0,
+/// whose relations are learned on the fly from `constraint` (forward
+/// transition learning) and `current` (target states).
+fn saturate_predecessors_learns_on_the_fly(threads: u32) -> AllocResult<()> {
+    let mref = setup(threads);
+    mref.with_manager_shared(|manager| {
+        let (inc_event, _) = saturation_event(manager, &Vectors::new(), &[1], &[1])?;
+        let (flip_event, _) = saturation_event(manager, &Vectors::new(), &[0, 1], &[0])?;
+        let events = [inc_event, flip_event];
+
+        let learned_inc = std::sync::Mutex::new(LDDFunction::empty_set(manager));
+        let learned_flip = std::sync::Mutex::new(LDDFunction::empty_set(manager));
+
+        let relation = |e: usize,
+                        current: &LDDFunction,
+                        constraint: &LDDFunction|
+         -> AllocResult<LDDFunction> {
+            assert!(!current.is_empty());
+            assert!(!constraint.is_empty());
+            match e {
+                0 => {
+                    // Learn forward counter increments from candidate source
+                    // states in `constraint` at level 1.
+                    let mut learned = learned_inc.lock().unwrap();
+                    let mut spine = constraint.clone();
+                    while let Some((counter, _, right)) = spine.node() {
+                        if counter < 4 {
+                            *learned =
+                                learned.union(&from_vectors(manager, [[counter, counter + 1]])?)?;
+                        }
+                        spine = right;
+                    }
+                    Ok(learned.clone())
+                }
+                1 => {
+                    // Learn flip `0 -> 1` when counter is 4 from `constraint`
+                    // at level 0.
+                    let mut learned = learned_flip.lock().unwrap();
+                    let mut spine = constraint.clone();
+                    while let Some((x, down, right)) = spine.node() {
+                        if x == 0 {
+                            let mut c_spine = down;
+                            while let Some((counter, _, c_right)) = c_spine.node() {
+                                if counter == 4 {
+                                    *learned =
+                                        learned.union(&from_vectors(manager, [[0, 1, 4]])?)?;
+                                }
+                                c_spine = c_right;
+                            }
+                        }
+                        spine = right;
+                    }
+                    Ok(learned.clone())
+                }
+                _ => unreachable!(),
+            }
+        };
+
+        let target = from_vectors(manager, [[1, 4, 0]])?;
+        let constraint = from_vectors(manager, [[0, 0, 0], [0, 2, 0], [0, 3, 0], [0, 4, 0]])?;
+        let mut epoch = 0;
+        let result = loop {
+            let before_inc = learned_inc.lock().unwrap().clone();
+            let before_flip = learned_flip.lock().unwrap().clone();
+            let result = target.saturate_predecessors(
+                &constraint,
+                &events,
+                epoch,
+                |_, e, current, constraint| relation(e, current, constraint),
+            )?;
+            if *learned_inc.lock().unwrap() == before_inc
+                && *learned_flip.lock().unwrap() == before_flip
+            {
+                break result;
+            }
+            epoch += 1;
+        };
+
+        let expected = Vectors::from([vec![0, 2, 0], vec![0, 3, 0], vec![0, 4, 0], vec![1, 4, 0]]);
+        assert_eq!(to_vectors(&result), expected);
+        Ok(())
+    })
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn saturate_predecessors_learns_on_the_fly_t1() -> AllocResult<()> {
+    saturate_predecessors_learns_on_the_fly(1)
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn saturate_predecessors_learns_on_the_fly_t2() -> AllocResult<()> {
+    saturate_predecessors_learns_on_the_fly(2)
+}
+
+#[test]
+fn saturate_predecessors_progress_and_error() -> AllocResult<()> {
+    let mref = setup(1);
+    mref.with_manager_shared(|manager| {
+        let inc = (0..4).map(|i| vec![i, i + 1]).collect::<Vectors>();
+        let flip = Vectors::from([vec![0, 1, 4]]);
+        let (events, relations): (Vec<_>, Vec<_>) = [
+            saturation_event(manager, &inc, &[1], &[1])?,
+            saturation_event(manager, &flip, &[0, 1], &[0])?,
+        ]
+        .into_iter()
+        .unzip();
+
+        let target = from_vectors(manager, [[1, 4, 0]])?;
+        let constraint = from_vectors(manager, [[0, 2, 0], [0, 3, 0], [0, 4, 0]])?;
+
+        let reported = std::sync::Mutex::new(Vec::new());
+        let result = target.saturate_predecessors_with_progress(
+            &constraint,
+            &events,
+            0,
+            |_, e, _, _| AllocResult::Ok(relations[e].clone()),
+            0,
+            |_, level, node| {
+                reported.lock().unwrap().push((level, to_vectors(node)));
+            },
+        )?;
+
+        let expected = Vectors::from([vec![0, 2, 0], vec![0, 3, 0], vec![0, 4, 0], vec![1, 4, 0]]);
+        assert_eq!(to_vectors(&result), expected);
+
+        let reported = reported.into_inner().unwrap();
+        assert!(!reported.is_empty());
+        for (level, vectors) in &reported {
+            assert_eq!(*level, 0);
+            assert!(vectors.is_subset(&expected));
+        }
+        for pair in reported.windows(2) {
+            assert!(pair[0].1.is_subset(&pair[1].1));
+        }
+        assert_eq!(reported.last().unwrap().1, expected);
+
+        // Errors returned by the relation closure stop saturation and are
+        // propagated to the caller.
+        #[derive(Debug, PartialEq, Eq)]
+        enum TestError {
+            Oom,
+            Custom,
+        }
+        impl From<oxidd::error::OutOfMemory> for TestError {
+            fn from(_: oxidd::error::OutOfMemory) -> Self {
+                Self::Oom
+            }
+        }
+        let err = target.saturate_predecessors(&constraint, &events, 1, |_, _, _, _| {
+            Err(TestError::Custom)
+        });
+        assert_eq!(err.err(), Some(TestError::Custom));
+        Ok(())
+    })
+}

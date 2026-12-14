@@ -26,7 +26,9 @@ use oxidd_core::error::OutOfMemory;
 use oxidd_core::util::{EdgeDropGuard, Own, Ref};
 use oxidd_core::{ApplyCache, LevelNo, Node};
 
-use crate::apply_rec::{apply_relational_successors, apply_union, spine};
+use crate::apply_rec::{
+    apply_relational_predecessors, apply_relational_successors, apply_union, spine,
+};
 use crate::recursor::{Recursor, SequentialRecursor};
 use crate::{LDDManager, LDDOp, LDDTerminal, SaturationEvent, make_node, stat};
 
@@ -55,6 +57,7 @@ use crate::{LDDManager, LDDOp, LDDTerminal, SaturationEvent, make_node, stat};
 /// result that was memoized before a relation grew does not include the new
 /// transitions, so a caller that learns relations has to repeat the call with a
 /// new epoch until the relations no longer change.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn saturate<M, R, F, E>(
     manager: &M,
     rec: R,
@@ -346,20 +349,383 @@ where
     }
 }
 
+/// Returns `μX. q ∪ (constraint ∩ pre(X))`, the vectors of `q` and those of
+/// `constraint` that reach `q` through vectors of `constraint` only, where
+/// `pre` takes one step back along any event in `events` whose `top` is
+/// `>= level`.
+///
+/// Computed by constrained saturation:
+///
+/// > Y. Zhao, G. Ciardo, *Symbolic CTL model checking of asynchronous systems
+/// > using constrained saturation*, ATVA 2009.
+///
+/// Both `q` and `constraint` reside at `level`. Before event `e` fires backward
+/// on a node `set` within `constraint` at its `top` level, saturation calls
+/// `relation(e, set, constraint)` and fires the relation it returns. The
+/// relation may grow between calls, for example by learning transitions from
+/// the source states in `constraint` or target states in `set`. With a parallel
+/// recursor, `relation` is called from any worker, also concurrently.
+///
+/// An error returned by `relation` stops saturation and is returned; running
+/// out of memory is converted into `E`.
+///
+/// With `progress = Some((max_level, report))`, `report(level, node)` is
+/// called with the node saturation is working on at every `level <=
+/// max_level`, after its children were saturated and after every round of
+/// firing that grew it. At `level` 0, every such node is a subset of the
+/// result, and the nodes reported for one call only grow.
+///
+/// Results are memoized in the apply cache under `(node, constraint, epoch)`,
+/// where `epoch` stands in for the relations: calls with the same `epoch` share
+/// their cached results, so it has to differ whenever the relations differ. In
+/// particular, a result that was memoized before a relation grew does not
+/// include the new transitions, so a caller that learns relations has to repeat
+/// the call with a new epoch until the relations no longer change.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn saturate_predecessors<M, R, F, E>(
+    manager: &M,
+    rec: R,
+    level: LevelNo,
+    q: Ref<'_, M::Edge>,
+    constraint: Ref<'_, M::Edge>,
+    events: &[SaturationEvent<Ref<'_, M::Edge>>],
+    epoch: u32,
+    relation: &F,
+    progress: Option<(LevelNo, &Progress<'_, M>)>,
+) -> Result<Own<M::Edge>, E>
+where
+    M: LDDManager,
+    R: ConstrainedSatRecursor<M, F, E>,
+    F: ?Sized + Fn(usize, Ref<'_, M::Edge>, Ref<'_, M::Edge>) -> Result<Own<M::Edge>, E>,
+    E: From<OutOfMemory>,
+{
+    let levels = events.iter().map(|e| e.top as usize + 1).max().unwrap_or(0);
+    let mut events_at = vec![Vec::new(); levels];
+    for (index, event) in events.iter().enumerate() {
+        debug_assert!(
+            event.top >= level,
+            "every event must have top >= level ({} < {level})",
+            event.top
+        );
+        events_at[event.top as usize].push(index);
+    }
+
+    let saturation = ConstrainedSaturation {
+        manager,
+        events,
+        events_at,
+        epoch,
+        relation,
+        progress,
+    };
+    saturation.saturate(rec, level, q, constraint)
+}
+
+/// The information that stays the same during a constrained predecessor
+/// saturation run.
+pub(crate) struct ConstrainedSaturation<'a, M: LDDManager, F: ?Sized> {
+    manager: &'a M,
+    events: &'a [SaturationEvent<Ref<'a, M::Edge>>],
+    /// The indices of the events per `top` level.
+    events_at: Vec<Vec<usize>>,
+    /// The number that the cache entries of this call are keyed on.
+    epoch: u32,
+    /// Returns the relation of an event, see [`saturate_predecessors`].
+    relation: &'a F,
+    /// Reports the nodes at the levels up to the given one as they grow.
+    progress: Option<(LevelNo, &'a Progress<'a, M>)>,
+}
+
+/// One entry of a node's spine paired with the matching down-branch of
+/// `constraint`, if `constraint` contains the same value.
+type ChildPair<'a, M> = (
+    &'a <M as oxidd_core::Manager>::InnerNodeValue,
+    Ref<'a, <M as oxidd_core::Manager>::Edge>,
+    Option<Ref<'a, <M as oxidd_core::Manager>::Edge>>,
+);
+
+/// How constrained predecessor saturation recurses on independent sub-problems:
+/// sequentially, or forked onto the worker pool.
+pub(crate) trait ConstrainedSatRecursor<M: LDDManager, F: ?Sized, E>: Recursor<M> {
+    /// Saturates the child pairs `pairs` at `level + 1`.
+    fn saturate_children(
+        self,
+        sat: &ConstrainedSaturation<'_, M, F>,
+        level: LevelNo,
+        pairs: &[ChildPair<'_, M>],
+    ) -> Result<Children<M>, E>;
+
+    /// Fires the events `events` of `level` backward on `current` within
+    /// `constraint`, and returns `current` united with the predecessors.
+    fn fire_events(
+        self,
+        sat: &ConstrainedSaturation<'_, M, F>,
+        level: LevelNo,
+        current: Ref<'_, M::Edge>,
+        constraint: Ref<'_, M::Edge>,
+        events: &[usize],
+    ) -> Result<Own<M::Edge>, E>;
+}
+
+impl<M, F, E> ConstrainedSatRecursor<M, F, E> for SequentialRecursor
+where
+    M: LDDManager,
+    F: ?Sized + Fn(usize, Ref<'_, M::Edge>, Ref<'_, M::Edge>) -> Result<Own<M::Edge>, E>,
+    E: From<OutOfMemory>,
+{
+    fn saturate_children(
+        self,
+        sat: &ConstrainedSaturation<'_, M, F>,
+        level: LevelNo,
+        pairs: &[ChildPair<'_, M>],
+    ) -> Result<Children<M>, E> {
+        sat.saturate_children_seq(self, level, pairs)
+    }
+
+    fn fire_events(
+        self,
+        sat: &ConstrainedSaturation<'_, M, F>,
+        level: LevelNo,
+        current: Ref<'_, M::Edge>,
+        constraint: Ref<'_, M::Edge>,
+        events: &[usize],
+    ) -> Result<Own<M::Edge>, E> {
+        sat.fire_events_seq(self, level, current, constraint, events)
+    }
+}
+
+impl<M, F, E> ConstrainedSaturation<'_, M, F>
+where
+    M: LDDManager,
+    F: ?Sized + Fn(usize, Ref<'_, M::Edge>, Ref<'_, M::Edge>) -> Result<Own<M::Edge>, E>,
+    E: From<OutOfMemory>,
+{
+    /// Returns `q` closed under the events at `level` and below within
+    /// `constraint`, memoized on `(q, constraint, epoch)`.
+    fn saturate<R: ConstrainedSatRecursor<M, F, E>>(
+        &self,
+        rec: R,
+        level: LevelNo,
+        q: Ref<'_, M::Edge>,
+        constraint: Ref<'_, M::Edge>,
+    ) -> Result<Own<M::Edge>, E> {
+        let manager = self.manager;
+        stat!(call LDDOp::SaturatePredecessors);
+
+        // Terminals are fixed points, an empty constraint admits no
+        // predecessors, and below the deepest top no event applies.
+        if level as usize >= self.events_at.len()
+            || matches!(manager.get_node(q), Node::Terminal(_))
+            || matches!(manager.get_node(constraint), Node::Terminal(_))
+        {
+            return Ok(manager.clone_edge(q));
+        }
+
+        stat!(cache_query LDDOp::SaturatePredecessors);
+        if let Some(([result], [])) = manager.apply_cache().get_extended(
+            manager,
+            LDDOp::SaturatePredecessors,
+            (&[q, constraint], &[self.epoch]),
+        ) {
+            stat!(cache_hit LDDOp::SaturatePredecessors);
+            return Ok(result);
+        }
+
+        let mut current =
+            EdgeDropGuard::new(manager, self.saturate_below(rec, level, q, constraint)?);
+        self.report(level, current.borrowed());
+        let events_here = &self.events_at[level as usize];
+        if !events_here.is_empty() {
+            // Fire the events of this level until nothing changes, saturating
+            // the children again after a round that grew the node.
+            loop {
+                let before = EdgeDropGuard::new(manager, manager.clone_edge(current.borrowed()));
+                current = EdgeDropGuard::new(
+                    manager,
+                    rec.fire_events(self, level, current.borrowed(), constraint, events_here)?,
+                );
+
+                if current.borrowed() == before.borrowed() {
+                    break;
+                }
+                self.report(level, current.borrowed());
+                current = EdgeDropGuard::new(
+                    manager,
+                    self.saturate_below(rec, level, current.borrowed(), constraint)?,
+                );
+                self.report(level, current.borrowed());
+            }
+        }
+
+        let result = current.into_edge();
+        manager.apply_cache().add_extended(
+            manager,
+            LDDOp::SaturatePredecessors,
+            (&[q, constraint], &[self.epoch]),
+            (&[result.borrowed()], &[]),
+        );
+        Ok(result)
+    }
+
+    /// Calls the progress report with `node` at `level`, if it asks for that
+    /// level.
+    fn report(&self, level: LevelNo, node: Ref<'_, M::Edge>) {
+        if let Some((max_level, report)) = self.progress
+            && level <= max_level
+        {
+            report(level, node);
+        }
+    }
+
+    /// Fires event `e` (of `level`) backward on `current` within `constraint`
+    /// and returns `current` united with its predecessors.
+    fn fire<R: Recursor<M>>(
+        &self,
+        rec: R,
+        level: LevelNo,
+        current: Ref<'_, M::Edge>,
+        constraint: Ref<'_, M::Edge>,
+        e: usize,
+    ) -> Result<Own<M::Edge>, E> {
+        let manager = self.manager;
+        let relation = EdgeDropGuard::new(manager, (self.relation)(e, current, constraint)?);
+        let predecessors = EdgeDropGuard::new(
+            manager,
+            apply_relational_predecessors(
+                manager,
+                rec,
+                level,
+                current,
+                relation.borrowed(),
+                self.events[e].meta_at_top,
+                constraint,
+            )?,
+        );
+        Ok(apply_union(
+            manager,
+            rec,
+            level,
+            current,
+            predecessors.borrowed(),
+        )?)
+    }
+
+    /// Returns the node at `level` with the values of `q` and every child
+    /// saturated against the matching child of `constraint`.
+    fn saturate_below<R: ConstrainedSatRecursor<M, F, E>>(
+        &self,
+        rec: R,
+        level: LevelNo,
+        q: Ref<'_, M::Edge>,
+        constraint: Ref<'_, M::Edge>,
+    ) -> Result<Own<M::Edge>, E> {
+        let manager = self.manager;
+        if level as usize + 1 >= self.events_at.len() {
+            return Ok(manager.clone_edge(q));
+        }
+
+        let mut pairs = Vec::new();
+        let mut c_spine = spine(manager, constraint).peekable();
+        for (value, down) in spine(manager, q) {
+            // Both spines are strictly increasing in value, so `constraint` is
+            // walked once.
+            while c_spine.peek().is_some_and(|(cv, _)| *cv < value) {
+                c_spine.next();
+            }
+            let c_down = match c_spine.peek() {
+                Some((cv, cd)) if *cv == value => {
+                    let cd = *cd;
+                    c_spine.next();
+                    Some(cd)
+                }
+                _ => None,
+            };
+            pairs.push((value, down, c_down));
+        }
+
+        let mut children = rec
+            .saturate_children(self, level, &pairs)?
+            .into_iter()
+            .rev();
+
+        let mut result = EdgeDropGuard::new(manager, manager.get_terminal(LDDTerminal::Empty)?);
+        while let Some((value, down)) = children.next() {
+            match make_node(manager, level, &value, down, result.into_edge()) {
+                Ok(node) => result = EdgeDropGuard::new(manager, node),
+                Err(err) => {
+                    for (_, down) in children {
+                        manager.drop_edge(down);
+                    }
+                    return Err(err.into());
+                }
+            }
+        }
+        Ok(result.into_edge())
+    }
+
+    /// Implements [`ConstrainedSatRecursor::fire_events`] without splitting:
+    /// each event fires on the result of the previous one.
+    fn fire_events_seq<R: Recursor<M>>(
+        &self,
+        rec: R,
+        level: LevelNo,
+        current: Ref<'_, M::Edge>,
+        constraint: Ref<'_, M::Edge>,
+        events: &[usize],
+    ) -> Result<Own<M::Edge>, E> {
+        let manager = self.manager;
+        let mut current = EdgeDropGuard::new(manager, manager.clone_edge(current));
+        for &e in events {
+            current = EdgeDropGuard::new(
+                manager,
+                self.fire(rec, level, current.borrowed(), constraint, e)?,
+            );
+        }
+        Ok(current.into_edge())
+    }
+
+    /// Implements [`ConstrainedSatRecursor::saturate_children`] without
+    /// splitting.
+    fn saturate_children_seq<R: ConstrainedSatRecursor<M, F, E>>(
+        &self,
+        rec: R,
+        level: LevelNo,
+        pairs: &[ChildPair<'_, M>],
+    ) -> Result<Children<M>, E> {
+        let mut children = Vec::with_capacity(pairs.len());
+        for &(value, down, c_down) in pairs {
+            let sat_down = match c_down {
+                Some(c_down) => self.saturate(rec, level + 1, down, c_down),
+                None => Ok(self.manager.clone_edge(down)),
+            };
+            match sat_down {
+                Ok(down) => children.push((value.clone(), down)),
+                Err(err) => {
+                    for (_, down) in children {
+                        self.manager.drop_edge(down);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(children)
+    }
+}
+
 #[cfg(feature = "multi-threading")]
 mod mt {
     use oxidd_core::error::OutOfMemory;
-    use oxidd_core::util::{Own, Ref};
+    use oxidd_core::util::{EdgeDropGuard, Own, Ref};
     use oxidd_core::{HasWorkers, LevelNo};
-
-    use oxidd_core::util::EdgeDropGuard;
 
     use crate::apply_rec::apply_union;
     use crate::recursor::mt::ParallelRecursor;
     use crate::recursor::{Recursor, SequentialRecursor};
     use crate::{LDDManager, collect_children};
 
-    use super::{Children, SatRecursor, Saturation};
+    use super::{
+        ChildPair, Children, ConstrainedSatRecursor, ConstrainedSaturation, SatRecursor, Saturation,
+    };
 
     /// Returns the spine of `set` without its first `n` entries.
     fn spine_skip<'a, M: LDDManager>(
@@ -404,8 +770,8 @@ mod mt {
             let rest = spine_skip(manager, spine, mid);
             let (first, second) = self.join(
                 manager,
-                |rec| rec.saturate_children(sat, level, spine, mid),
-                |rec| rec.saturate_children(sat, level, rest, len - mid),
+                |rec| SatRecursor::saturate_children(rec, sat, level, spine, mid),
+                |rec| SatRecursor::saturate_children(rec, sat, level, rest, len - mid),
             );
             match (first, second) {
                 (Ok(mut first), Ok(second)) => {
@@ -441,8 +807,98 @@ mod mt {
             let (first, second) = events.split_at(events.len() / 2);
             let (first, second) = self.join(
                 manager,
-                |rec| rec.fire_events(sat, level, current, first),
-                |rec| rec.fire_events(sat, level, current, second),
+                |rec| SatRecursor::fire_events(rec, sat, level, current, first),
+                |rec| SatRecursor::fire_events(rec, sat, level, current, second),
+            );
+            // Guard both halves before propagating an error, so that the
+            // result of the other half is dropped.
+            let first = first.map(|edge| EdgeDropGuard::new(manager, edge));
+            let second = second.map(|edge| EdgeDropGuard::new(manager, edge));
+            let (first, second) = (first?, second?);
+            Ok(apply_union(
+                manager,
+                self,
+                level,
+                first.borrowed(),
+                second.borrowed(),
+            )?)
+        }
+    }
+
+    /// Splits the child pairs of a node, and the events of a level, in two
+    /// halves that are processed in parallel, until the split depth is reached.
+    /// The relation closure is called from every worker, so it must be `Sync`.
+    impl<M, F, E> ConstrainedSatRecursor<M, F, E> for ParallelRecursor
+    where
+        M: LDDManager + HasWorkers,
+        M::Edge: Send + Sync,
+        M::InnerNodeValue: Send + Sync,
+        F: ?Sized + Fn(usize, Ref<'_, M::Edge>, Ref<'_, M::Edge>) -> Result<Own<M::Edge>, E> + Sync,
+        E: From<OutOfMemory> + Send,
+    {
+        fn saturate_children(
+            self,
+            sat: &ConstrainedSaturation<'_, M, F>,
+            level: LevelNo,
+            pairs: &[ChildPair<'_, M>],
+        ) -> Result<Children<M>, E> {
+            if Recursor::<M>::should_switch_to_sequential(self) {
+                return sat.saturate_children_seq(SequentialRecursor, level, pairs);
+            }
+            if pairs.len() < 2 {
+                return sat.saturate_children_seq(self, level, pairs);
+            }
+
+            let manager = sat.manager;
+            let (first, second) = pairs.split_at(pairs.len() / 2);
+            let (first, second) = self.join(
+                manager,
+                |rec| ConstrainedSatRecursor::saturate_children(rec, sat, level, first),
+                |rec| ConstrainedSatRecursor::saturate_children(rec, sat, level, second),
+            );
+            match (first, second) {
+                (Ok(mut first), Ok(second)) => {
+                    first.extend(second);
+                    Ok(first)
+                }
+                (Err(error), other) | (other, Err(error)) => {
+                    for (_, down) in other.into_iter().flatten() {
+                        manager.drop_edge(down);
+                    }
+                    Err(error)
+                }
+            }
+        }
+
+        /// Fires both halves of the events on `current` (Jacobi) and unites
+        /// the results; within a half, the events fire one after the other.
+        fn fire_events(
+            self,
+            sat: &ConstrainedSaturation<'_, M, F>,
+            level: LevelNo,
+            current: Ref<'_, M::Edge>,
+            constraint: Ref<'_, M::Edge>,
+            events: &[usize],
+        ) -> Result<Own<M::Edge>, E> {
+            if Recursor::<M>::should_switch_to_sequential(self) {
+                return sat.fire_events_seq(SequentialRecursor, level, current, constraint, events);
+            }
+            if events.len() < 2 {
+                return sat.fire_events_seq(self, level, current, constraint, events);
+            }
+
+            let manager = sat.manager;
+            let (first, second) = events.split_at(events.len() / 2);
+            let (first, second) = self.join(
+                manager,
+                |rec| {
+                    ConstrainedSatRecursor::fire_events(rec, sat, level, current, constraint, first)
+                },
+                |rec| {
+                    ConstrainedSatRecursor::fire_events(
+                        rec, sat, level, current, constraint, second,
+                    )
+                },
             );
             // Guard both halves before propagating an error, so that the
             // result of the other half is dropped.

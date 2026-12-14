@@ -496,6 +496,191 @@ macro_rules! ldd_function_methods {
                 )))
             }
 
+            /// Returns `μX. self ∪ (constraint ∩ pre(X))`, the vectors of
+            /// `self` and those of `constraint` that reach `self` through
+            /// vectors of `constraint` only, where `pre` takes one step back
+            /// along any event in `events`. In CTL this is `E[constraint U self]`.
+            ///
+            /// Computed by constrained saturation:
+            ///
+            /// > Y. Zhao, G. Ciardo, *Symbolic CTL model checking of
+            /// > asynchronous systems using constrained saturation*, ATVA 2009.
+            ///
+            /// Every vector in `self` and `constraint` must have the same
+            /// length, and the events must fit within it. `self` need not be a
+            /// subset of `constraint`. Before event `e` fires backward on a
+            /// node `node` within `constraint` at its `top` level, saturation
+            /// fires the relation returned by
+            /// `relation(manager, e, node, constraint)`, which may learn the
+            /// relation on the fly. `manager` is the manager that saturation
+            /// runs on, so that `relation` can use the `_edge` variants of the
+            /// operations instead of locking the manager again. An error of
+            /// `relation` stops saturation and is returned, and running out of
+            /// memory is converted into `E`.
+            ///
+            /// With the `multi-threading` feature, `relation` is called from
+            /// the workers of the manager, also concurrently, hence
+            /// [`MaybeSync`][$crate::util::MaybeSync]; without it, on the
+            /// calling thread. It is called while the manager is in use, so it
+            /// must not lock the manager exclusively.
+            ///
+            /// Intermediate results are memoized in the apply cache under
+            /// `(node, constraint, epoch)`, where `epoch` stands in for the
+            /// relations. Every call with the same `epoch` on a manager shares
+            /// its cached results, so `epoch` must be changed whenever a
+            /// relation changes, also when it was learned during the previous
+            /// call.
+            pub fn saturate_predecessors<F, E>(
+                &self,
+                constraint: &Self,
+                events: &[$crate::ldd::SaturationEvent],
+                epoch: u32,
+                relation: F,
+            ) -> ::std::result::Result<Self, E>
+            where
+                F: for<'id> Fn(
+                        &<Self as ::oxidd_core::function::Function>::Manager<'id>,
+                        usize,
+                        &Self,
+                        &Self,
+                    ) -> ::std::result::Result<Self, E>
+                    + $crate::util::MaybeSync,
+                E: ::std::convert::From<::oxidd_core::error::OutOfMemory> + $crate::util::MaybeSend,
+            {
+                use ::oxidd_core::function::Function;
+                self.with_manager_shared(|manager, _| {
+                    Self::saturate_predecessors_edge(
+                        manager, 0, self, constraint, events, epoch, relation, None,
+                    )
+                })
+            }
+
+            /// Like [`saturate_predecessors`][Self::saturate_predecessors], and
+            /// calls `progress(manager, level, node)` with the node that
+            /// saturation works on at every `level <= max_level`, after its
+            /// children were saturated and after every round of firing that
+            /// grew it. At level 0, every such node is a subset of the result,
+            /// and they only grow. It can be called from any worker.
+            pub fn saturate_predecessors_with_progress<F, E, P>(
+                &self,
+                constraint: &Self,
+                events: &[$crate::ldd::SaturationEvent],
+                epoch: u32,
+                relation: F,
+                max_level: ::oxidd_core::LevelNo,
+                progress: P,
+            ) -> ::std::result::Result<Self, E>
+            where
+                F: for<'id> Fn(
+                        &<Self as ::oxidd_core::function::Function>::Manager<'id>,
+                        usize,
+                        &Self,
+                        &Self,
+                    ) -> ::std::result::Result<Self, E>
+                    + $crate::util::MaybeSync,
+                P: for<'id> Fn(
+                        &<Self as ::oxidd_core::function::Function>::Manager<'id>,
+                        ::oxidd_core::LevelNo,
+                        &Self,
+                    ) + Sync,
+                E: ::std::convert::From<::oxidd_core::error::OutOfMemory> + $crate::util::MaybeSend,
+            {
+                use ::oxidd_core::function::Function;
+                self.with_manager_shared(|manager, _| {
+                    let progress =
+                        |level: ::oxidd_core::LevelNo, node: &Self| progress(manager, level, node);
+                    Self::saturate_predecessors_edge(
+                        manager,
+                        0,
+                        self,
+                        constraint,
+                        events,
+                        epoch,
+                        relation,
+                        Some((max_level, &progress)),
+                    )
+                })
+            }
+
+            /// Computes the constrained predecessor saturation of `set` within
+            /// `constraint`, both residing at `level`, using the
+            /// already-borrowed `manager`; the lock-free counterpart of
+            /// [`saturate_predecessors`][Self::saturate_predecessors]. Every
+            /// event must have `top >= level`.
+            #[allow(clippy::too_many_arguments)]
+            pub fn saturate_predecessors_edge<'id, F, E>(
+                manager: &<Self as ::oxidd_core::function::Function>::Manager<'id>,
+                level: ::oxidd_core::LevelNo,
+                set: &Self,
+                constraint: &Self,
+                events: &[$crate::ldd::SaturationEvent],
+                epoch: u32,
+                relation: F,
+                progress: ::std::option::Option<(
+                    ::oxidd_core::LevelNo,
+                    &(dyn Fn(::oxidd_core::LevelNo, &Self) + Sync + '_),
+                )>,
+            ) -> ::std::result::Result<Self, E>
+            where
+                F: Fn(
+                        &<Self as ::oxidd_core::function::Function>::Manager<'id>,
+                        usize,
+                        &Self,
+                        &Self,
+                    ) -> ::std::result::Result<Self, E>
+                    + $crate::util::MaybeSync,
+                E: ::std::convert::From<::oxidd_core::error::OutOfMemory> + $crate::util::MaybeSend,
+            {
+                use ::oxidd_core::{Manager, function::Function};
+                let events: Vec<_> = events
+                    .iter()
+                    .map(|event| ::oxidd_rules_ldd::SaturationEvent {
+                        meta_at_top: event.meta_at_top.as_edge(manager),
+                        top: event.top,
+                    })
+                    .collect();
+                let relation = |e: usize,
+                                node: ::oxidd_core::util::Ref<'_, _>,
+                                constraint: ::oxidd_core::util::Ref<'_, _>|
+                 -> ::std::result::Result<_, E> {
+                    let node = Self::from_edge_ref(manager, node);
+                    let constraint = Self::from_edge_ref(manager, constraint);
+                    let relation = relation(manager, e, &node, &constraint)?;
+                    Ok(manager.clone_edge(relation.as_edge(manager)))
+                };
+                let report = progress.map(|(max_level, report)| {
+                    (
+                        max_level,
+                        move |level: ::oxidd_core::LevelNo, node: ::oxidd_core::util::Ref<'_, _>| {
+                            report(level, &Self::from_edge_ref(manager, node))
+                        },
+                    )
+                });
+                let report = report.as_ref().map(|(max_level, report)| {
+                    (
+                        *max_level,
+                        report
+                            as &(dyn for<'r> Fn(
+                                ::oxidd_core::LevelNo,
+                                ::oxidd_core::util::Ref<'r, _>,
+                            ) + Sync),
+                    )
+                });
+                Ok(Self(FunctionInner::from_edge(
+                    manager,
+                    FunctionInner::saturate_predecessors_edge(
+                        manager,
+                        level,
+                        set.as_edge(manager),
+                        constraint.as_edge(manager),
+                        &events,
+                        epoch,
+                        &relation,
+                        report,
+                    )?,
+                )))
+            }
+
             /// Returns `self ∪ {cube}`, where the vectors of `self` have the
             /// length of `cube`.
             ///

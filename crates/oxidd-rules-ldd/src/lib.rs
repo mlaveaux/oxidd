@@ -120,6 +120,10 @@ pub enum LDDOp {
     /// Saturation. The cache key also holds the epoch, because the result
     /// depends on the relations.
     Saturate,
+
+    /// Constrained predecessor saturation. The cache key also holds the epoch,
+    /// because the result depends on the relations.
+    SaturatePredecessors,
 }
 
 trait LDDManager:

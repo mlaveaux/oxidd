@@ -1066,7 +1066,7 @@ impl<'a, M: LDDManager> Iterator for Spine<'a, M> {
 /// while `meta` is an inner node, since the write half still descends it. Hence
 /// the operands determine the result level, and it is not part of the cache
 /// key.
-fn apply_relational_predecessors<M: LDDManager, R: Recursor<M>>(
+pub(crate) fn apply_relational_predecessors<M: LDDManager, R: Recursor<M>>(
     manager: &M,
     rec: R,
     level: LevelNo,
@@ -1768,6 +1768,7 @@ where
     /// results. Nothing has to be swept, since entries of other epochs never
     /// match and are overwritten like any other entry.
     #[inline]
+    #[allow(clippy::type_complexity)]
     pub fn saturate_edge<'id, Rel, E>(
         manager: &<Self as Function>::Manager<'id>,
         level: LevelNo,
@@ -1790,6 +1791,56 @@ where
             SequentialRecursor,
             level,
             set,
+            events,
+            epoch,
+            relation,
+            progress,
+        )
+    }
+
+    /// Constrained predecessor saturation: returns
+    /// `μX. set ∪ (constraint ∩ pre(X))`, where `pre` takes one step back along
+    /// any event in `events`.
+    ///
+    /// Both `set` and `constraint` reside at `level`, and every event must have
+    /// `top >= level`. Before event `e` fires backward on a node `node` within
+    /// `constraint` at its `top` level, saturation fires the relation returned
+    /// by `relation(e, node, constraint)`. This allows learning the relation on
+    /// the fly. An error of `relation` stops saturation and is returned, and
+    /// running out of memory is converted into `E`.
+    ///
+    /// Intermediate results are memoized in the apply cache under
+    /// `(node, constraint, epoch)`.
+    #[inline]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn saturate_predecessors_edge<'id, Rel, E>(
+        manager: &<Self as Function>::Manager<'id>,
+        level: LevelNo,
+        set: Ref<'_, EdgeOfFunc<'id, Self>>,
+        constraint: Ref<'_, EdgeOfFunc<'id, Self>>,
+        events: &[SaturationEvent<Ref<'_, EdgeOfFunc<'id, Self>>>],
+        epoch: u32,
+        relation: &Rel,
+        progress: Option<(
+            LevelNo,
+            &(dyn for<'r> Fn(LevelNo, Ref<'r, EdgeOfFunc<'id, Self>>) + Sync + '_),
+        )>,
+    ) -> Result<OwnEdgeOfFunc<'id, Self>, E>
+    where
+        Rel: ?Sized
+            + Fn(
+                usize,
+                Ref<'_, EdgeOfFunc<'id, Self>>,
+                Ref<'_, EdgeOfFunc<'id, Self>>,
+            ) -> Result<OwnEdgeOfFunc<'id, Self>, E>,
+        E: From<OutOfMemory>,
+    {
+        crate::saturate::saturate_predecessors(
+            manager,
+            SequentialRecursor,
+            level,
+            set,
+            constraint,
             events,
             epoch,
             relation,
@@ -2069,6 +2120,7 @@ pub mod mt {
         /// relational products and unions that fire the events. `relation` is
         /// called from every worker, also concurrently.
         #[inline]
+        #[allow(clippy::type_complexity)]
         pub fn saturate_edge<'id, Rel, E>(
             manager: &<Self as Function>::Manager<'id>,
             level: LevelNo,
@@ -2094,6 +2146,55 @@ pub mod mt {
                     ParallelRecursor::new(manager),
                     level,
                     set,
+                    events,
+                    epoch,
+                    relation,
+                    progress,
+                )
+            };
+            // Enter the pool once, so that saturation and every call of
+            // `relation` run on the workers.
+            oxidd_core::WorkerPool::install(manager.workers(), saturate)
+        }
+
+        /// See [`LDDFunction::saturate_predecessors_edge`].
+        ///
+        /// The children of a node are saturated in parallel, and so are the
+        /// predecessor firings and unions for the events of a level. `relation`
+        /// is called from every worker, also concurrently.
+        #[inline]
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        pub fn saturate_predecessors_edge<'id, Rel, E>(
+            manager: &<Self as Function>::Manager<'id>,
+            level: LevelNo,
+            set: Ref<'_, EdgeOfFunc<'id, Self>>,
+            constraint: Ref<'_, EdgeOfFunc<'id, Self>>,
+            events: &[SaturationEvent<Ref<'_, EdgeOfFunc<'id, Self>>>],
+            epoch: u32,
+            relation: &Rel,
+            progress: Option<(
+                LevelNo,
+                &(dyn for<'r> Fn(LevelNo, Ref<'r, EdgeOfFunc<'id, Self>>) + Sync + '_),
+            )>,
+        ) -> Result<OwnEdgeOfFunc<'id, Self>, E>
+        where
+            INodeValOfFunc<'id, Self>: Send + Sync,
+            Rel: ?Sized
+                + Fn(
+                    usize,
+                    Ref<'_, EdgeOfFunc<'id, Self>>,
+                    Ref<'_, EdgeOfFunc<'id, Self>>,
+                ) -> Result<OwnEdgeOfFunc<'id, Self>, E>
+                + Sync,
+            E: From<OutOfMemory> + Send,
+        {
+            let saturate = || {
+                crate::saturate::saturate_predecessors(
+                    manager,
+                    ParallelRecursor::new(manager),
+                    level,
+                    set,
+                    constraint,
                     events,
                     epoch,
                     relation,
